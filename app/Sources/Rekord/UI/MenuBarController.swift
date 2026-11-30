@@ -5,8 +5,16 @@ import RekordCore
 struct LastExportInfo: Equatable {
     let url: URL
     let fileSize: Int64
-    let format: ExportFormat
+    let format: ExportMediaFormat
     let date: Date
+    let thumbnail: NSImage?
+
+    static func == (lhs: LastExportInfo, rhs: LastExportInfo) -> Bool {
+        lhs.url == rhs.url &&
+        lhs.fileSize == rhs.fileSize &&
+        lhs.format == rhs.format &&
+        lhs.date == rhs.date
+    }
 }
 
 @MainActor
@@ -43,7 +51,7 @@ final class MenuBarController: NSObject {
             img?.isTemplate = true
             button.image = img
             button.contentTintColor = nil
-        case .countdown(let sec):
+        case .countdown(let sec, _):
             button.title = " \(sec)"
             button.image = NSImage(systemSymbolName: "timer", accessibilityDescription: "Countdown")
             button.contentTintColor = .systemOrange
@@ -112,12 +120,16 @@ private struct MenuBarPopoverView: View {
                 Text("Rekord")
                     .font(.system(size: 14, weight: .bold))
                 Spacer()
-                Text(GlobalHotkeyManager.shortcutDisplayLabel)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.15)))
+                HStack(spacing: 4) {
+                    Text(GlobalHotkeyManager.screenshotShortcutLabel)
+                    Text("•").foregroundStyle(.tertiary)
+                    Text(GlobalHotkeyManager.recordShortcutLabel)
+                }
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.15)))
             }
 
             if !permissions.hasScreenRecording {
@@ -127,7 +139,7 @@ private struct MenuBarPopoverView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Izin Screen Recording Diperlukan")
                             .font(.system(size: 11.5, weight: .semibold))
-                        Text("Aktifkan agar bisa merekam layar.")
+                        Text("Aktifkan agar bisa screenshot & merekam layar.")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
@@ -146,19 +158,31 @@ private struct MenuBarPopoverView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.14)))
             }
 
-            // Primary Action
+            // Primary Actions
             actionSection
 
             Divider()
 
-            // Quick Toggles
+            // Quick Toggles (separate Quick Export for Screenshot & Video, shared Auto-Copy)
             VStack(spacing: 8) {
+                Toggle(isOn: $settings.quickExportScreenshotEnabled) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Quick Export Screenshot (\(settings.defaultScreenshotFormat.rawValue))")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Langsung simpan tanpa buka Preview")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
                 Toggle(isOn: $settings.quickExportEnabled) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Quick Export (\(settings.defaultFormat.rawValue))")
-                            .font(.system(size: 12.5, weight: .medium))
+                        Text("Quick Export Video (\(settings.defaultFormat.rawValue))")
+                            .font(.system(size: 12, weight: .medium))
                         Text("Langsung simpan \(settings.defaultFormat.rawValue) begitu Stop")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -167,37 +191,48 @@ private struct MenuBarPopoverView: View {
 
                 Toggle(isOn: $settings.autoCopyToClipboard) {
                     Text("Auto-Copy ke Clipboard")
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
             }
 
-            // Last Export Card
+            // Unified Last Export Card (Video & Screenshot)
             if let last = coordinator.lastExport {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Ekspor Terakhir")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    HStack {
+                    HStack(spacing: 8) {
+                        if let thumb = last.thumbnail {
+                            Image(nsImage: thumb)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 34, height: 34)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
+                                )
+                        }
                         VStack(alignment: .leading, spacing: 1) {
                             Text(last.url.lastPathComponent)
                                 .font(.system(size: 11.5, weight: .medium))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Text("\(last.format.rawValue) • \(PreviewExportViewModel.formatBytes(last.fileSize))")
+                            Text("\(last.format.displayLabel) • \(PreviewExportViewModel.formatBytes(last.fileSize))")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button {
-                            coordinator.copyMediaToClipboard(url: last.url, format: last.format)
+                            coordinator.copyLastExportToClipboard(last)
                         } label: {
                             Image(systemName: "doc.on.doc")
                         }
                         .controlSize(.small)
-                        .help("Salin \(last.format.rawValue) ke Clipboard")
+                        .help("Salin \(last.format.displayLabel) ke Clipboard")
 
                         Button {
                             NSWorkspace.shared.activateFileViewerSelecting([last.url])
@@ -244,38 +279,72 @@ private struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 300)
+        .frame(width: 316)
     }
 
     @ViewBuilder
     private var actionSection: some View {
         switch coordinator.sessionState {
         case .idle, .previewing:
-            Button {
-                coordinator.beginSelection()
-            } label: {
-                HStack {
-                    Image(systemName: "viewfinder")
-                    Text("Pilih Area & Rekam")
-                        .font(.system(size: 13, weight: .semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.96, green: 0.27, blue: 0.24)))
-                .foregroundStyle(.white)
-            }
-            .buttonStyle(.plain)
-
-        case .selecting:
             HStack(spacing: 8) {
                 Button {
-                    coordinator.startRecordingFromSelection()
+                    coordinator.beginSelection(mode: .screenshot)
                 } label: {
-                    Text("Mulai Rekam")
+                    VStack(spacing: 3) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "camera.viewfinder")
+                            Text("Screenshot")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        Text(GlobalHotkeyManager.screenshotShortcutLabel)
+                            .font(.system(size: 10, design: .monospaced))
+                            .opacity(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.16, green: 0.52, blue: 0.98)))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    coordinator.beginSelection(mode: .record)
+                } label: {
+                    VStack(spacing: 3) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "record.circle")
+                            Text("Rekam")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        Text(GlobalHotkeyManager.recordShortcutLabel)
+                            .font(.system(size: 10, design: .monospaced))
+                            .opacity(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.96, green: 0.27, blue: 0.24)))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+
+        case .selecting(let mode):
+            HStack(spacing: 8) {
+                Button {
+                    if mode == .screenshot {
+                        coordinator.captureScreenshotFromSelection()
+                    } else {
+                        coordinator.startRecordingFromSelection()
+                    }
+                } label: {
+                    Text(mode == .screenshot ? "Ambil Screenshot" : "Mulai Rekam")
                         .font(.system(size: 12.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.96, green: 0.27, blue: 0.24)))
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(mode == .screenshot ? Color(red: 0.16, green: 0.52, blue: 0.98) : Color(red: 0.96, green: 0.27, blue: 0.24))
+                        )
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
@@ -285,7 +354,7 @@ private struct MenuBarPopoverView: View {
                 }
             }
 
-        case .countdown(let sec):
+        case .countdown(let sec, _):
             HStack {
                 ProgressView().controlSize(.small)
                 Text("Memulai dalam \(sec)…")
@@ -343,7 +412,7 @@ private struct MenuBarPopoverView: View {
 
         case .quickExporting(let progress):
             VStack(alignment: .leading, spacing: 6) {
-                Text("Quick Export mengonversi \(settings.defaultFormat.rawValue) (\(Int(progress * 100))%)…")
+                Text("Quick Export mengonversi (\(Int(progress * 100))%)…")
                     .font(.system(size: 12, weight: .medium))
                 ProgressView(value: progress)
             }

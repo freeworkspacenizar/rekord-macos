@@ -14,7 +14,7 @@ final class PreviewExportWindowController: NSObject, NSWindowDelegate {
         recording: RecordingResult,
         settings: AppSettings,
         exportEngine: ExportEngine,
-        onExportCompleted: @escaping (URL, Int64, ExportFormat) -> Void,
+        onExportCompleted: @escaping (URL, Int64, ExportMediaFormat) -> Void,
         onCopyMedia: @escaping (URL, ExportFormat) -> Void
     ) {
         close()
@@ -97,7 +97,7 @@ final class PreviewExportViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     private var timeObserver: Any?
-    private let onExportCompleted: (URL, Int64, ExportFormat) -> Void
+    private let onExportCompleted: (URL, Int64, ExportMediaFormat) -> Void
     private let onCopyMedia: (URL, ExportFormat) -> Void
     private let onRequestClose: () -> Void
 
@@ -105,7 +105,7 @@ final class PreviewExportViewModel: ObservableObject {
         recording: RecordingResult,
         settings: AppSettings,
         exportEngine: ExportEngine,
-        onExportCompleted: @escaping (URL, Int64, ExportFormat) -> Void,
+        onExportCompleted: @escaping (URL, Int64, ExportMediaFormat) -> Void,
         onCopyMedia: @escaping (URL, ExportFormat) -> Void,
         onRequestClose: @escaping () -> Void
     ) {
@@ -190,7 +190,7 @@ final class PreviewExportViewModel: ObservableObject {
 
         Task { @MainActor in
             do {
-                let outputURL = try settings.makeOutputFileURL(fileExtension: selectedFormat.fileExtension)
+                let outputURL = try settings.makeOutputFileURL(kind: .video, fileExtension: selectedFormat.fileExtension)
                 let resultURL = try await exportEngine.exportAnimation(
                     inputURL: inputURL,
                     outputURL: outputURL,
@@ -215,7 +215,7 @@ final class PreviewExportViewModel: ObservableObject {
                 } else {
                     statusBanner = "\(selectedFormat.rawValue) tersimpan: \(resultURL.lastPathComponent) (\(Self.formatBytes(fileSize)))"
                 }
-                onExportCompleted(resultURL, fileSize, selectedFormat)
+                onExportCompleted(resultURL, fileSize, .video(selectedFormat))
             } catch {
                 isExporting = false
                 errorMessage = error.localizedDescription
@@ -236,7 +236,7 @@ final class PreviewExportViewModel: ObservableObject {
 
         Task { @MainActor in
             do {
-                let outputURL = try settings.makeOutputFileURL(fileExtension: "mp4")
+                let outputURL = try settings.makeOutputFileURL(kind: .video, fileExtension: "mp4")
                 let resultURL = try await exportEngine.exportMP4(
                     inputURL: inputURL,
                     outputURL: outputURL,
@@ -251,6 +251,7 @@ final class PreviewExportViewModel: ObservableObject {
                 isExporting = false
                 exportProgress = 1.0
                 statusBanner = "MP4 tersimpan: \(resultURL.lastPathComponent) (\(Self.formatBytes(fileSize)))"
+                onExportCompleted(resultURL, fileSize, .mp4)
                 NSWorkspace.shared.activateFileViewerSelecting([resultURL])
             } catch {
                 isExporting = false

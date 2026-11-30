@@ -20,8 +20,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let win = NSWindow(contentViewController: hosting)
         win.title = "Rekord Settings"
-        win.styleMask = [.titled, .closable]
-        win.setContentSize(NSSize(width: 500, height: 570))
+        win.styleMask = [.titled, .closable, .resizable]
+        win.setContentSize(NSSize(width: 540, height: 680))
+        win.minSize = NSSize(width: 500, height: 560)
         win.center()
         win.delegate = self
         win.isReleasedWhenClosed = false
@@ -42,12 +43,13 @@ private struct SettingsView: View {
     var body: some View {
         Form {
             Section("Alur Export & Penyimpanan") {
-                Toggle("Quick Export (otomatis simpan begitu Stop tanpa Preview)", isOn: $settings.quickExportEnabled)
+                Toggle("Quick Export Screenshot (langsung simpan tanpa Preview)", isOn: $settings.quickExportScreenshotEnabled)
+                Toggle("Quick Export Video (otomatis simpan begitu Stop tanpa Preview)", isOn: $settings.quickExportEnabled)
                 Toggle("Auto-Copy hasil ke Clipboard setelah selesai", isOn: $settings.autoCopyToClipboard)
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Folder Penyimpanan")
+                        Text("Folder Penyimpanan Bersama")
                         Text(settings.outputDirectoryPath)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -69,8 +71,66 @@ private struct SettingsView: View {
                 }
             }
 
-            Section("Pengaturan Default Export") {
-                Picker("Default Format", selection: $settings.defaultFormat) {
+            Section("Pengaturan Default Screenshot") {
+                Picker("Default Format Screenshot", selection: $settings.defaultScreenshotFormat) {
+                    Text("PNG (Lossless & Transparan)").tag(ScreenshotFormat.png)
+                    Text("JPG (Ringan, Tanpa Transparansi)").tag(ScreenshotFormat.jpg)
+                    Text("WebP (Modern & Ringan)").tag(ScreenshotFormat.webp)
+                    Text("AVIF (Kompresi Maksimal)").tag(ScreenshotFormat.avif)
+                    Text("PDF (Dokumen Siap Bagi)").tag(ScreenshotFormat.pdf)
+                }
+
+                Picker("Skala Resolusi Screenshot", selection: $settings.defaultScreenshotScaleMode) {
+                    ForEach(ExportScaleMode.allCases) { mode in
+                        Text(mode.displayLabel).tag(mode)
+                    }
+                }
+
+                if settings.defaultScreenshotScaleMode == .custom {
+                    Stepper("Lebar Custom: \(settings.defaultScreenshotCustomWidth) px", value: $settings.defaultScreenshotCustomWidth, in: 240...3840, step: 80)
+                }
+
+                if settings.defaultScreenshotFormat.supportsLosslessToggle {
+                    Toggle("Lossless WebP", isOn: $settings.defaultScreenshotLosslessWebP)
+                }
+
+                if settings.defaultScreenshotFormat.supportsQualitySlider {
+                    let maxQ = settings.defaultScreenshotFormat.maxQuality
+                    let disabled = settings.defaultScreenshotFormat == .webp && settings.defaultScreenshotLosslessWebP
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Kualitas \(settings.defaultScreenshotFormat.rawValue)")
+                            Spacer()
+                            Text(disabled ? "Lossless" : "\(min(maxQ, settings.defaultScreenshotQuality))%")
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(min(maxQ, settings.defaultScreenshotQuality)) },
+                                set: { settings.defaultScreenshotQuality = Int(round($0)) }
+                            ),
+                            in: 1...Double(maxQ),
+                            step: 1
+                        )
+                        .disabled(disabled)
+                    }
+                }
+
+                if settings.defaultScreenshotFormat == .pdf {
+                    Picker("Ukuran Halaman PDF", selection: $settings.defaultPDFPageSize) {
+                        ForEach(PDFPageSizePreset.allCases) { preset in
+                            Text(preset.displayLabel).tag(preset)
+                        }
+                    }
+                }
+
+                Toggle("Sertakan Drop-Shadow pada Window Capture", isOn: $settings.windowCaptureIncludeShadow)
+                Toggle("Putar Suara Shutter Saat Screenshot", isOn: $settings.playScreenshotSound)
+            }
+
+            Section("Pengaturan Default Video") {
+                Picker("Default Format Video", selection: $settings.defaultFormat) {
                     Text("WebP (5–10× smaller size)").tag(ExportFormat.webp)
                     Text("GIF (Universal)").tag(ExportFormat.gif)
                 }
@@ -82,7 +142,7 @@ private struct SettingsView: View {
                     Text("30 FPS").tag(30)
                 }
 
-                Picker("Skala Resolusi", selection: $settings.defaultScaleMode) {
+                Picker("Skala Resolusi Video", selection: $settings.defaultScaleMode) {
                     ForEach(ExportScaleMode.allCases) { mode in
                         Text(mode.displayLabel).tag(mode)
                     }
@@ -92,7 +152,7 @@ private struct SettingsView: View {
                     Stepper("Lebar Custom: \(settings.defaultCustomWidth) px", value: $settings.defaultCustomWidth, in: 240...2560, step: 40)
                 }
 
-                Picker("Kualitas", selection: $settings.defaultQuality) {
+                Picker("Kualitas Video", selection: $settings.defaultQuality) {
                     ForEach(ExportQualityPreset.allCases) { preset in
                         Text("\(preset.rawValue) — \(preset.subtitle(for: settings.defaultFormat))").tag(preset)
                     }
@@ -102,18 +162,28 @@ private struct SettingsView: View {
             }
 
             Section("Perekaman & Kontrol") {
-                Picker("Countdown Sebelum Rekam", selection: $settings.countdownSeconds) {
+                Picker("Countdown Sebelum Tangkap / Rekam", selection: $settings.countdownSeconds) {
                     Text("Off").tag(0)
                     Text("3 detik").tag(3)
                 }
                 Toggle("Tampilkan Kursor Mouse", isOn: $settings.showCursor)
-                Toggle("Highlight Efek Klik Mouse", isOn: $settings.highlightClicks)
+                Toggle("Highlight Efek Klik Mouse (Mode Rekam)", isOn: $settings.highlightClicks)
                 Toggle("Izinkan Geser Posisi Frame Saat Merekam", isOn: $settings.allowPanDuringRecording)
 
                 HStack {
-                    Text("Global Hotkey")
+                    Text("Global Hotkey Screenshot")
                     Spacer()
-                    Text(GlobalHotkeyManager.shortcutDisplayLabel)
+                    Text(GlobalHotkeyManager.screenshotShortcutLabel)
+                        .font(.system(.body, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.secondary.opacity(0.18)))
+                }
+
+                HStack {
+                    Text("Global Hotkey Rekam Layar")
+                    Spacer()
+                    Text(GlobalHotkeyManager.recordShortcutLabel)
                         .font(.system(.body, design: .monospaced))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
@@ -127,7 +197,7 @@ private struct SettingsView: View {
                         .foregroundStyle(permissions.hasScreenRecording ? .green : .orange)
                     VStack(alignment: .leading) {
                         Text("Screen Recording")
-                        Text("Wajib untuk merekam area layar & Snap ke Jendela")
+                        Text("Wajib untuk screenshot, merekam layar, & Snap ke Jendela")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -172,7 +242,7 @@ private struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(minWidth: 480, minHeight: 520)
+        .frame(minWidth: 500, minHeight: 560)
     }
 
     private func pickOutputFolder() {

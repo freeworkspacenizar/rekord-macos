@@ -1,12 +1,13 @@
 import AppKit
+import AudioToolbox
 import UniformTypeIdentifiers
 import UserNotifications
 import RekordCore
 
 enum AppSessionState: Equatable {
     case idle
-    case selecting
-    case countdown(Int)
+    case selecting(OverlayCaptureMode)
+    case countdown(Int, target: OverlayCaptureMode)
     case recording
     case paused
     case stopping
@@ -15,7 +16,9 @@ enum AppSessionState: Equatable {
 }
 
 /// Central application coordinator managing the full lifecycle:
-/// Menu Bar / Global Hotkey -> Dynamic Frame Selection -> Countdown -> ScreenCaptureKit (+Click Ripple) -> Preview/Quick Export -> Bundled FFmpeg WebP/GIF/MP4.
+/// Menu Bar / Global Hotkeys (⌘⇧6 Record, ⌘⇧7 Screenshot) -> Unified Selection Overlay -> Countdown ->
+/// ScreenCaptureKit (Video + Click Ripple / Area / Full Screen / Window+Shadow) ->
+/// Multi-Window Studio Screenshot Preview or Video Preview / Quick Export -> 5-Format Screenshot & WebP/GIF/MP4 Video.
 @MainActor
 final class AppCoordinator: ObservableObject {
     @Published private(set) var sessionState: AppSessionState = .idle
@@ -26,12 +29,16 @@ final class AppCoordinator: ObservableObject {
     let settings = AppSettings()
     let permissions = PermissionsManager()
     let exportEngine = ExportEngine()
+    let screenshotExportEngine = ScreenshotExportEngine()
 
     private lazy var overlayController = SelectionOverlayController(settings: settings)
     private let countdownHUD = CountdownHUD()
     private let clickHighlightOverlay = ClickHighlightOverlay()
     private let captureEngine = ScreenCaptureEngine()
+    private let screenshotCaptureEngine = ScreenshotCaptureEngine()
     private let previewController = PreviewExportWindowController()
+    private var screenshotPreviewControllers: [UUID: ScreenshotPreviewWindowController] = [:]
+    private var lastScreenshotCascadePoint: NSPoint?
     private let settingsController = SettingsWindowController()
     private var menuBarController: MenuBarController?
     private var hotkeyManager: GlobalHotkeyManager?
@@ -40,8 +47,8 @@ final class AppCoordinator: ObservableObject {
         setupCallbacks()
         menuBarController = MenuBarController(coordinator: self)
 
-        hotkeyManager = GlobalHotkeyManager { [weak self] _ in
-            self?.handleGlobalHotkey()
+        hotkeyManager = GlobalHotkeyManager { [weak self] action in
+            self?.handleGlobalHotkey(action)
         }
         hotkeyManager?.register()
 
@@ -49,8 +56,7 @@ final class AppCoordinator: ObservableObject {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
 
-        // Automatically trigger macOS Screen Recording & Accessibility (Click Highlight) prompts sequentially on first launch
-        // so opening /Applications/Rekord.app registers both permissions cleanly in System Settings.
+        // Automatically trigger macOS Screen Recording & Accessibility prompts sequentially on first launch.
         permissions.refresh()
         let needsScreen = !permissions.hasScreenRecording
         let needsAccessibility = !permissions.hasAccessibility && !settings.hasPromptedInitialAccessibility
@@ -72,34 +78,47 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    func handleGlobalHotkey() {
-        switch sessionState {
-        case .idle, .previewing:
-            beginSelection()
-        case .selecting:
-            startRecordingFromSelection()
-        case .countdown:
-            cancelSession()
-        case .recording, .paused:
-            stopRecording()
-        case .stopping, .quickExporting:
-            break
+    func handleGlobalHotkey(_ action: GlobalHotkeyAction) {
+        switch action {
+        case .record:
+            switch sessionState {
+            case .idle, .previewing:
+                beginSelection(mode: .record)
+            case .selecting:
+                startRecordingFromSelection()
+            case .countdown:
+                cancelSession()
+            case .recording, .paused:
+                stopRecording()
+            case .stopping, .quickExporting:
+                break
+            }
+
+        case .screenshot:
+            switch sessionState {
+            case .idle, .previewing:
+                beginSelection(mode: .screenshot)
+            case .selecting:
+                captureScreenshotFromSelection()
+            case .countdown:
+                cancelSession()
+            case .recording, .paused, .stopping, .quickExporting:
+                break
+            }
         }
     }
 
-    func beginSelection() {
+    func beginSelection(mode: OverlayCaptureMode = .record) {
         lastError = nil
         menuBarController?.closePopover()
         permissions.refresh()
 
         if !permissions.hasScreenRecording {
-            // Trigger macOS's native ScreenCaptureKit prompt BEFORE opening the full-screen overlay
-            // so the system dialog appears unobstructed and automatically registers Rekord in System Settings.
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let granted = await self.permissions.triggerScreenRecordingSystemPrompt()
                 if granted {
-                    self.openSelectionOverlay()
+                    self.openSelectionOverlay(initialMode: mode)
                 } else {
                     self.lastError = "Aktifkan izin Screen Recording untuk Rekord di System Settings, lalu buka ulang Rekord."
                 }
@@ -107,30 +126,227 @@ final class AppCoordinator: ObservableObject {
             return
         }
 
-        openSelectionOverlay()
+        openSelectionOverlay(initialMode: mode)
     }
 
-    private func openSelectionOverlay() {
-        guard overlayController.showForSelection() else {
-            lastError = "Tidak ada layar aktif yang terdeteksi untuk perekaman."
+    private func openSelectionOverlay(initialMode: OverlayCaptureMode) {
+        guard overlayController.showForSelection(initialMode: initialMode) else {
+            lastError = "Tidak ada layar aktif yang terdeteksi."
             sessionState = .idle
             syncMenuBar()
             menuBarController?.openPopover()
             return
         }
-        sessionState = .selecting
+        sessionState = .selecting(initialMode)
         elapsedSeconds = 0
         syncMenuBar()
     }
 
-    func startRecordingFromSelection() {
-        guard sessionState == .selecting else { return }
+    // MARK: - Screenshot Capture Lifecycle
+
+    func captureScreenshotFromSelection() {
+        guard case .selecting = sessionState else { return }
         lastError = nil
         menuBarController?.closePopover()
 
         let countdownSec = settings.countdownSeconds
         if countdownSec > 0 {
-            sessionState = .countdown(countdownSec)
+            sessionState = .countdown(countdownSec, target: .screenshot)
+            overlayController.transition(to: .countdown)
+            syncMenuBar()
+
+            countdownHUD.run(seconds: countdownSec, centeredIn: overlayController.selectionGlobalRect) { [weak self] in
+                self?.launchActualScreenshotCapture()
+            }
+        } else {
+            launchActualScreenshotCapture()
+        }
+    }
+
+    private func launchActualScreenshotCapture() {
+        guard let screen = overlayController.targetScreen else {
+            lastError = "Display target tidak ditemukan untuk mengambil screenshot."
+            cancelSession()
+            menuBarController?.openPopover()
+            return
+        }
+
+        let displayID = overlayController.targetDisplayID
+        let rect = overlayController.selectionRect
+        let selectedWindowID = overlayController.selectedWindowID
+        let isFullScreen = overlayController.isFullScreenSelection
+        let excludedIDs = overlayController.excludedWindowIDs
+        let scaleFactor = screen.backingScaleFactor
+        let showCursor = settings.showCursor
+        let includeShadow = settings.windowCaptureIncludeShadow
+
+        // Close overlay immediately so selection borders never linger during capture.
+        overlayController.close()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Tiny flush so WindowServer clears the overlay panels cleanly.
+            try? await Task.sleep(nanoseconds: 50_000_000)
+
+            do {
+                let capture: ScreenshotCaptureResult
+                if let windowID = selectedWindowID {
+                    capture = try await self.screenshotCaptureEngine.captureWindow(
+                        windowID: windowID,
+                        includeShadow: includeShadow,
+                        showCursor: showCursor,
+                        fallbackDisplayID: displayID,
+                        fallbackAppKitLocalRect: rect,
+                        displaySizePoints: screen.frame.size,
+                        scaleFactor: scaleFactor,
+                        excludedWindowNumbers: excludedIDs
+                    )
+                } else {
+                    capture = try await self.screenshotCaptureEngine.captureDisplayRegion(
+                        displayID: displayID,
+                        appKitLocalRect: rect,
+                        displaySizePoints: screen.frame.size,
+                        scaleFactor: scaleFactor,
+                        showCursor: showCursor,
+                        isFullScreen: isFullScreen,
+                        excludedWindowNumbers: excludedIDs
+                    )
+                }
+
+                if self.settings.playScreenshotSound {
+                    self.playShutterSound()
+                }
+
+                if self.settings.quickExportScreenshotEnabled {
+                    await self.performQuickScreenshotExport(capture: capture)
+                } else {
+                    self.openScreenshotPreviewWindow(capture: capture)
+                }
+            } catch {
+                let detail = error.localizedDescription
+                self.lastError = "Gagal mengambil screenshot: \(detail)"
+                self.sessionState = .idle
+                self.syncMenuBar()
+                self.permissions.refresh()
+
+                if !self.permissions.hasScreenRecording || detail.localizedCaseInsensitiveContains("TCC") || detail.localizedCaseInsensitiveContains("declined") {
+                    self.presentScreenRecordingPermissionAlert()
+                } else {
+                    self.menuBarController?.openPopover()
+                }
+            }
+        }
+    }
+
+    private func openScreenshotPreviewWindow(capture: ScreenshotCaptureResult) {
+        let controller = ScreenshotPreviewWindowController()
+        let controllerID = controller.id
+        screenshotPreviewControllers[controllerID] = controller
+
+        // Multi-window screenshot previews are independent and do not lock AppSessionState.
+        sessionState = .idle
+        syncMenuBar()
+
+        controller.show(
+            capture: capture,
+            settings: settings,
+            exportEngine: screenshotExportEngine,
+            cascadeFrom: lastScreenshotCascadePoint,
+            onExportCompleted: { [weak self] url, size, format, cgImage in
+                self?.recordExportSuccess(
+                    url: url,
+                    size: size,
+                    format: .screenshot(format),
+                    thumbnail: self?.makeThumbnail(from: cgImage)
+                )
+            },
+            onCopyToClipboard: { [weak self] cgImage, url, format in
+                self?.copyScreenshotToClipboard(image: cgImage, url: url, format: format)
+            },
+            onWindowClosed: { [weak self] closedID in
+                self?.screenshotPreviewControllers.removeValue(forKey: closedID)
+                if self?.screenshotPreviewControllers.isEmpty == true {
+                    self?.lastScreenshotCascadePoint = nil
+                }
+            }
+        )
+        lastScreenshotCascadePoint = controller.currentTopLeftPoint
+    }
+
+    private func performQuickScreenshotExport(capture: ScreenshotCaptureResult) async {
+        sessionState = .quickExporting(0.25)
+        syncMenuBar()
+
+        let format = settings.defaultScreenshotFormat
+        let quality = min(format.maxQuality, max(1, settings.defaultScreenshotQuality))
+        let options = ScreenshotExportOptions(
+            format: format,
+            scaleMode: settings.defaultScreenshotScaleMode,
+            customWidth: settings.defaultScreenshotCustomWidth,
+            logicalWidth: max(1, Int(round(capture.logicalSize.width))),
+            nativePixelWidth: max(1, Int(round(capture.pixelSize.width))),
+            quality: quality,
+            losslessWebP: settings.defaultScreenshotLosslessWebP,
+            pdfPageSize: settings.defaultPDFPageSize,
+            jpegBackgroundColor: .white
+        )
+
+        do {
+            let outputURL = try settings.makeOutputFileURL(
+                kind: .screenshot,
+                fileExtension: format.fileExtension
+            )
+            let result = try await screenshotExportEngine.export(
+                image: capture.cgImage,
+                logicalSize: capture.logicalSize,
+                displayScaleFactor: capture.displayScaleFactor,
+                outputURL: outputURL,
+                options: options
+            )
+
+            let clipboardImage = ScreenshotExportEngine.scaleImage(
+                capture.cgImage,
+                targetWidth: Int(result.outputPixelSize.width),
+                targetHeight: Int(result.outputPixelSize.height),
+                opaqueBackground: nil
+            ) ?? capture.cgImage
+
+            if settings.autoCopyToClipboard {
+                copyScreenshotToClipboard(image: clipboardImage, url: result.url, format: format)
+            }
+
+            let mediaFmt = ExportMediaFormat.screenshot(format)
+            recordExportSuccess(
+                url: result.url,
+                size: result.fileSize,
+                format: mediaFmt,
+                thumbnail: makeThumbnail(from: capture.cgImage)
+            )
+            sendExportNotification(
+                url: result.url,
+                size: result.fileSize,
+                formatLabel: mediaFmt.displayLabel,
+                copied: settings.autoCopyToClipboard
+            )
+            sessionState = .idle
+            syncMenuBar()
+        } catch {
+            lastError = "Quick Export Screenshot gagal: \(error.localizedDescription)"
+            sessionState = .idle
+            syncMenuBar()
+        }
+    }
+
+    // MARK: - Video Recording Lifecycle
+
+    func startRecordingFromSelection() {
+        guard case .selecting = sessionState else { return }
+        lastError = nil
+        menuBarController?.closePopover()
+
+        let countdownSec = settings.countdownSeconds
+        if countdownSec > 0 {
+            sessionState = .countdown(countdownSec, target: .record)
             overlayController.transition(to: .countdown)
             syncMenuBar()
 
@@ -188,7 +404,7 @@ final class AppCoordinator: ObservableObject {
                         settings: settings,
                         exportEngine: exportEngine,
                         onExportCompleted: { [weak self] url, size, format in
-                            self?.recordExportSuccess(url: url, size: size, format: format)
+                            self?.recordExportSuccess(url: url, size: size, format: format, thumbnail: nil)
                         },
                         onCopyMedia: { [weak self] url, format in
                             self?.copyMediaToClipboard(url: url, format: format)
@@ -218,6 +434,8 @@ final class AppCoordinator: ObservableObject {
         settingsController.show(settings: settings, permissions: permissions)
     }
 
+    // MARK: - Multi-Representation Clipboard
+
     func copyMediaToClipboard(url: URL, format: ExportFormat) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -230,11 +448,87 @@ final class AppCoordinator: ObservableObject {
         pasteboard.writeObjects([item])
     }
 
+    func copyScreenshotToClipboard(image: CGImage, url: URL?, format: ScreenshotFormat) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+
+        let pngData = try? screenshotExportEngine.encodeImageData(image, format: .png)
+
+        if format == .pdf {
+            if let url, let pdfData = try? Data(contentsOf: url) {
+                item.setData(pdfData, forType: NSPasteboard.PasteboardType(UTType.pdf.identifier))
+            }
+            if let pngData {
+                item.setData(pngData, forType: NSPasteboard.PasteboardType(UTType.png.identifier))
+            }
+        } else {
+            if let pngData {
+                item.setData(pngData, forType: NSPasteboard.PasteboardType(UTType.png.identifier))
+            }
+            let rep = NSBitmapImageRep(cgImage: image)
+            if let tiffData = rep.tiffRepresentation {
+                item.setData(tiffData, forType: .tiff)
+            }
+        }
+
+        if let url {
+            item.setString(url.absoluteString, forType: .fileURL)
+        }
+
+        pasteboard.writeObjects([item])
+    }
+
+    func copyLastExportToClipboard(_ info: LastExportInfo) {
+        switch info.format {
+        case .video(let fmt):
+            copyMediaToClipboard(url: info.url, format: fmt)
+        case .mp4:
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            let item = NSPasteboardItem()
+            item.setString(info.url.absoluteString, forType: .fileURL)
+            pasteboard.writeObjects([item])
+        case .screenshot(let fmt):
+            if let nsImg = NSImage(contentsOf: info.url),
+               let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                copyScreenshotToClipboard(image: cgImg, url: info.url, format: fmt)
+            } else {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                let item = NSPasteboardItem()
+                if fmt == .pdf, let pdfData = try? Data(contentsOf: info.url) {
+                    item.setData(pdfData, forType: NSPasteboard.PasteboardType(UTType.pdf.identifier))
+                }
+                item.setString(info.url.absoluteString, forType: .fileURL)
+                pasteboard.writeObjects([item])
+            }
+        }
+    }
+
     // MARK: - Private
 
     private func setupCallbacks() {
         overlayController.onStartRecording = { [weak self] in
             self?.startRecordingFromSelection()
+        }
+        overlayController.onCaptureScreenshot = { [weak self] in
+            self?.captureScreenshotFromSelection()
+        }
+        overlayController.onStartScrollCapture = { [weak self] in
+            guard let self else { return }
+            self.overlayController.close()
+            self.sessionState = .idle
+            self.lastError = "Scrolling Screenshot akan tersedia pada Milestone 3."
+            self.syncMenuBar()
+            self.menuBarController?.openPopover()
+        }
+        overlayController.onCaptureModeChanged = { [weak self] mode in
+            guard let self else { return }
+            if case .selecting = self.sessionState {
+                self.sessionState = .selecting(mode)
+                self.syncMenuBar()
+            }
         }
         overlayController.onStopRecording = { [weak self] in
             self?.stopRecording()
@@ -344,7 +638,7 @@ final class AppCoordinator: ObservableObject {
         )
 
         do {
-            let outputURL = try settings.makeOutputFileURL(fileExtension: format.fileExtension)
+            let outputURL = try settings.makeOutputFileURL(kind: .video, fileExtension: format.fileExtension)
             let exportedURL = try await exportEngine.exportAnimation(
                 inputURL: recording.videoURL,
                 outputURL: outputURL,
@@ -360,8 +654,14 @@ final class AppCoordinator: ObservableObject {
             if settings.autoCopyToClipboard {
                 copyMediaToClipboard(url: exportedURL, format: format)
             }
-            recordExportSuccess(url: exportedURL, size: fileSize, format: format)
-            sendExportNotification(url: exportedURL, size: fileSize, format: format, copied: settings.autoCopyToClipboard)
+            let mediaFmt = ExportMediaFormat.video(format)
+            recordExportSuccess(url: exportedURL, size: fileSize, format: mediaFmt, thumbnail: nil)
+            sendExportNotification(
+                url: exportedURL,
+                size: fileSize,
+                formatLabel: mediaFmt.displayLabel,
+                copied: settings.autoCopyToClipboard
+            )
             sessionState = .idle
             syncMenuBar()
         } catch {
@@ -371,14 +671,43 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func recordExportSuccess(url: URL, size: Int64, format: ExportFormat) {
-        lastExport = LastExportInfo(url: url, fileSize: size, format: format, date: Date())
+    private func recordExportSuccess(url: URL, size: Int64, format: ExportMediaFormat, thumbnail: NSImage?) {
+        lastExport = LastExportInfo(url: url, fileSize: size, format: format, date: Date(), thumbnail: thumbnail)
     }
 
-    private func sendExportNotification(url: URL, size: Int64, format: ExportFormat, copied: Bool) {
+    private func makeThumbnail(from cgImage: CGImage) -> NSImage? {
+        let maxSide: CGFloat = 72
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        guard w > 0 && h > 0 else { return nil }
+        let ratio = min(maxSide / w, maxSide / h, 1.0)
+        let targetW = max(1, Int(round(w * ratio)))
+        let targetH = max(1, Int(round(h * ratio)))
+        guard let scaled = ScreenshotExportEngine.scaleImage(
+            cgImage,
+            targetWidth: targetW,
+            targetHeight: targetH,
+            opaqueBackground: nil
+        ) else {
+            return NSImage(cgImage: cgImage, size: NSSize(width: targetW, height: targetH))
+        }
+        return NSImage(cgImage: scaled, size: NSSize(width: targetW, height: targetH))
+    }
+
+    private func playShutterSound() {
+        let shutterPath = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif"
+        if FileManager.default.fileExists(atPath: shutterPath),
+           let sound = NSSound(contentsOfFile: shutterPath, byReference: true) {
+            sound.play()
+        } else {
+            AudioServicesPlaySystemSound(1108)
+        }
+    }
+
+    private func sendExportNotification(url: URL, size: Int64, formatLabel: String, copied: Bool) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Rekord — \(format.rawValue) Siap (\(PreviewExportViewModel.formatBytes(size)))"
+        content.title = "Rekord — \(formatLabel) Siap (\(PreviewExportViewModel.formatBytes(size)))"
         content.body = copied
             ? "\(url.lastPathComponent) tersimpan & disalin ke clipboard."
             : "\(url.lastPathComponent) tersimpan di \(url.deletingLastPathComponent().lastPathComponent)."
@@ -396,7 +725,7 @@ final class AppCoordinator: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Izin Screen Recording Diperlukan"
-        alert.informativeText = "Aktifkan \"Rekord\" di System Settings → Privacy & Security → Screen Recording, lalu coba rekam kembali."
+        alert.informativeText = "Aktifkan \"Rekord\" di System Settings → Privacy & Security → Screen Recording, lalu coba lagi."
         alert.addButton(withTitle: "Buka System Settings")
         alert.addButton(withTitle: "Nanti")
         if alert.runModal() == .alertFirstButtonReturn {
