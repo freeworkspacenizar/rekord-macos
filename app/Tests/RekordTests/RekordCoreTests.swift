@@ -668,6 +668,111 @@ struct RekordTestRunner {
                 try expect(!doc.hasAnnotations && doc.items.isEmpty && doc.cropRect == nil && doc.nextStepNumber == 1, "after resetAll")
                 doc.undo()
                 try expect(doc.items.count == 2 && doc.cropRect != nil, "undo resetAll restores state")
+            }),
+            ("AnnotationRenderer crops accurately, blurs/pixelates without edge bleed, and composites padded exports", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                let w = 400, h = 200
+                guard let ctx = CGContext(
+                    data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "base ctx") }
+
+                // Alternating 2px black & white vertical stripes to verify blur destroys contrast
+                for x in stride(from: 0, to: w, by: 2) {
+                    let isWhite = (x / 2) % 2 == 0
+                    ctx.setFillColor(red: isWhite ? 1 : 0, green: isWhite ? 1 : 0, blue: isWhite ? 1 : 0, alpha: 1.0)
+                    ctx.fill(CGRect(x: x, y: 0, width: 2, height: h))
+                }
+                let baseImage = ctx.makeImage()!
+
+                func sampleRGBA(_ img: CGImage, x: Int, yFromTop: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+                    var px = [UInt8](repeating: 0, count: 4)
+                    let sCtx = CGContext(
+                        data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    )!
+                    let cgY = img.height - 1 - yFromTop
+                    sCtx.draw(img, in: CGRect(x: -x, y: -cgY, width: img.width, height: img.height))
+                    return (px[0], px[1], px[2], px[3])
+                }
+
+                // 1. Empty document preserves exact dimensions
+                let emptyOut = AnnotationRenderer.render(
+                    baseImage: baseImage, logicalSize: CGSize(width: 200, height: 100),
+                    displayScaleFactor: 2.0, document: AnnotationDocument(), baseHasAlpha: false
+                )
+                try expect(emptyOut.cgImage.width == 400 && emptyOut.cgImage.height == 200, "empty dims")
+
+                // 2. Crop 50% -> 200 x 100 px
+                var cropDoc = AnnotationDocument()
+                cropDoc.setCropRect(CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5))
+                let cropOut = AnnotationRenderer.render(
+                    baseImage: baseImage, logicalSize: CGSize(width: 200, height: 100),
+                    displayScaleFactor: 2.0, document: cropDoc, baseHasAlpha: false
+                )
+                try expect(cropOut.cgImage.width == 200 && cropOut.cgImage.height == 100, "crop dims \(cropOut.cgImage.width)x\(cropOut.cgImage.height)")
+
+                // 3. Blur/Pixelate obscures stripes AND preserves alpha == 255 at border (no edge bleed)
+                var blurDoc = AnnotationDocument()
+                blurDoc.addItem(AnnotationItem(kind: .blur(rect: CGRect(x: 0.05, y: 0.1, width: 0.4, height: 0.8), style: .pixelate, intensity: 1.0)))
+                blurDoc.addItem(AnnotationItem(kind: .blur(rect: CGRect(x: 0.6, y: 0.1, width: 0.4, height: 0.8), style: .gaussian, intensity: 1.0)))
+                let blurOut = AnnotationRenderer.render(
+                    baseImage: baseImage, logicalSize: CGSize(width: 200, height: 100),
+                    displayScaleFactor: 2.0, document: blurDoc, baseHasAlpha: false
+                )
+                // Inside Gaussian blur region, alternating 0/255 stripes average out near mid-gray (60..200)
+                let midBlurred = sampleRGBA(blurOut.cgImage, x: 320, yFromTop: 100)
+                try expect(midBlurred.0 > 60 && midBlurred.0 < 200, "expected gaussian blur mid-gray, got \(midBlurred)")
+                // Right edge pixel touching blur border must stay opaque (clampedToExtent prevents alpha bleed)
+                let rightEdge = sampleRGBA(blurOut.cgImage, x: 399, yFromTop: 100)
+                try expect(rightEdge.3 == 255, "expected opaque right edge after blur, got alpha \(rightEdge.3)")
+
+                // 4. Background Padding + Vector alignment + JPG/PNG/PDF export
+                var padDoc = AnnotationDocument()
+                padDoc.setBackground(AnnotationBackgroundConfig(
+                    padding: .medium, cornerRadius: 12, shadowEnabled: true, backdrop: .gradientOcean
+                ))
+                padDoc.addNumberedStep(at: CGPoint(x: 0.5, y: 0.5), color: .red, strokeSize: .large)
+                padDoc.addItem(AnnotationItem(
+                    kind: .arrow(start: CGPoint(x: 0.1, y: 0.1), end: CGPoint(x: 0.4, y: 0.4)),
+                    color: .yellow, strokeSize: .medium
+                ))
+                padDoc.addItem(AnnotationItem(
+                    kind: .text(origin: CGPoint(x: 0.1, y: 0.7), text: "Step 1", fontSize: 18, hasPillBackground: true),
+                    color: .blue, strokeSize: .medium
+                ))
+                let padOut = AnnotationRenderer.render(
+                    baseImage: baseImage, logicalSize: CGSize(width: 200, height: 100),
+                    displayScaleFactor: 2.0, document: padDoc, baseHasAlpha: false
+                )
+                // 200 + 48*2 = 296 pt * 2x = 592 px; 100 + 48*2 = 196 pt * 2x = 392 px
+                try expect(padOut.cgImage.width == 592 && padOut.cgImage.height == 392, "padded dims \(padOut.cgImage.width)x\(padOut.cgImage.height)")
+                let cornerPx = sampleRGBA(padOut.cgImage, x: 4, yFromTop: 4)
+                try expect(cornerPx.2 > 150 && cornerPx.0 < 100, "expected blue ocean gradient at corner, got \(cornerPx)")
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordAnnotExport-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let exporter = ScreenshotExportEngine()
+                let jpgRes = try await exporter.export(
+                    image: padOut.cgImage, logicalSize: padOut.logicalSize, displayScaleFactor: 2.0,
+                    outputURL: tempDir.appendingPathComponent("annot.jpg"),
+                    options: ScreenshotExportOptions(format: .jpg, scaleMode: .native2x, logicalWidth: Int(padOut.logicalSize.width), nativePixelWidth: padOut.cgImage.width, quality: 90)
+                )
+                guard let jpgSrc = CGImageSourceCreateWithURL(jpgRes.url as CFURL, nil),
+                      let decodedJpg = CGImageSourceCreateImageAtIndex(jpgSrc, 0, nil) else {
+                    throw TestFailure(description: "decode annotated jpg")
+                }
+                let jpgCorner = sampleRGBA(decodedJpg, x: 4, yFromTop: 4)
+                try expect(jpgCorner.2 > 150 && jpgCorner.0 < 100, "JPEG should preserve gradient backdrop, got \(jpgCorner)")
+
+                let pdfRes = try await exporter.export(
+                    image: padOut.cgImage, logicalSize: padOut.logicalSize, displayScaleFactor: 2.0,
+                    outputURL: tempDir.appendingPathComponent("annot.pdf"),
+                    options: ScreenshotExportOptions(format: .pdf, scaleMode: .native2x, logicalWidth: Int(padOut.logicalSize.width), nativePixelWidth: padOut.cgImage.width, pdfPageSize: .autoFit)
+                )
+                try expect(pdfRes.fileSize > 500, "annotated PDF size")
             })
         ]
 

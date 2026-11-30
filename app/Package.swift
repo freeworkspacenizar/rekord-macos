@@ -16,6 +16,8 @@ let package = Package(
             path: "Sources/RekordCore",
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("ImageIO")
             ]
         ),
@@ -31,6 +33,8 @@ let package = Package(
                 .linkedFramework("AVKit"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("ImageIO"),
