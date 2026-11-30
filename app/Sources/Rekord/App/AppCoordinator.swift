@@ -8,6 +8,7 @@ enum AppSessionState: Equatable {
     case idle
     case selecting(OverlayCaptureMode)
     case countdown(Int, target: OverlayCaptureMode)
+    case capturingScreenshot
     case recording
     case paused
     case stopping
@@ -39,6 +40,10 @@ final class AppCoordinator: ObservableObject {
     private let previewController = PreviewExportWindowController()
     private var screenshotPreviewControllers: [UUID: ScreenshotPreviewWindowController] = [:]
     private var lastScreenshotCascadePoint: NSPoint?
+    private var hiddenScreenshotWindowIDs: Set<UUID> = []
+    private var hidSettingsDuringCapture: Bool = false
+    private var hidVideoPreviewDuringCapture: Bool = false
+    private var screenshotCaptureTask: Task<Void, Never>?
     private let settingsController = SettingsWindowController()
     private var menuBarController: MenuBarController?
     private var hotkeyManager: GlobalHotkeyManager?
@@ -90,7 +95,7 @@ final class AppCoordinator: ObservableObject {
                 cancelSession()
             case .recording, .paused:
                 stopRecording()
-            case .stopping, .quickExporting:
+            case .capturingScreenshot, .stopping, .quickExporting:
                 break
             }
 
@@ -102,7 +107,7 @@ final class AppCoordinator: ObservableObject {
                 captureScreenshotFromSelection()
             case .countdown:
                 cancelSession()
-            case .recording, .paused, .stopping, .quickExporting:
+            case .capturingScreenshot, .recording, .paused, .stopping, .quickExporting:
                 break
             }
         }
@@ -130,7 +135,9 @@ final class AppCoordinator: ObservableObject {
     }
 
     private func openSelectionOverlay(initialMode: OverlayCaptureMode) {
+        hideOpenAuxiliaryWindowsForCapture()
         guard overlayController.showForSelection(initialMode: initialMode) else {
+            restoreHiddenAuxiliaryWindows()
             lastError = "Tidak ada layar aktif yang terdeteksi."
             sessionState = .idle
             syncMenuBar()
@@ -140,6 +147,53 @@ final class AppCoordinator: ObservableObject {
         sessionState = .selecting(initialMode)
         elapsedSeconds = 0
         syncMenuBar()
+    }
+
+    private func hideOpenAuxiliaryWindowsForCapture() {
+        hiddenScreenshotWindowIDs.removeAll()
+        for (id, controller) in screenshotPreviewControllers where controller.isVisible {
+            controller.hideTemporarily()
+            hiddenScreenshotWindowIDs.insert(id)
+        }
+        if settingsController.isVisible {
+            settingsController.hideTemporarily()
+            hidSettingsDuringCapture = true
+        }
+        if previewController.isVisible {
+            previewController.hideTemporarily()
+            hidVideoPreviewDuringCapture = true
+        }
+    }
+
+    private func restoreHiddenAuxiliaryWindows() {
+        for id in hiddenScreenshotWindowIDs {
+            screenshotPreviewControllers[id]?.restoreAfterCapture(bringToFront: false)
+        }
+        hiddenScreenshotWindowIDs.removeAll()
+        if hidSettingsDuringCapture {
+            settingsController.restoreAfterCapture()
+            hidSettingsDuringCapture = false
+        }
+        if hidVideoPreviewDuringCapture {
+            previewController.restoreAfterCapture()
+            hidVideoPreviewDuringCapture = false
+        }
+    }
+
+    private var allExcludedRekordWindowIDs: Set<CGWindowID> {
+        var ids = overlayController.excludedWindowIDs
+        for controller in screenshotPreviewControllers.values {
+            if let num = controller.windowNumber {
+                ids.insert(CGWindowID(num))
+            }
+        }
+        if let num = settingsController.windowNumber {
+            ids.insert(CGWindowID(num))
+        }
+        if let num = previewController.windowNumber {
+            ids.insert(CGWindowID(num))
+        }
+        return ids
     }
 
     // MARK: - Screenshot Capture Lifecycle
@@ -175,18 +229,24 @@ final class AppCoordinator: ObservableObject {
         let rect = overlayController.selectionRect
         let selectedWindowID = overlayController.selectedWindowID
         let isFullScreen = overlayController.isFullScreenSelection
-        let excludedIDs = overlayController.excludedWindowIDs
+        let excludedIDs = allExcludedRekordWindowIDs
         let scaleFactor = screen.backingScaleFactor
         let showCursor = settings.showCursor
         let includeShadow = settings.windowCaptureIncludeShadow
 
-        // Close overlay immediately so selection borders never linger during capture.
+        // Transition immediately to `.capturingScreenshot` to block duplicate hotkey triggers.
+        sessionState = .capturingScreenshot
+        syncMenuBar()
         overlayController.close()
 
-        Task { @MainActor [weak self] in
+        screenshotCaptureTask?.cancel()
+        screenshotCaptureTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.screenshotCaptureTask = nil }
+
             // Tiny flush so WindowServer clears the overlay panels cleanly.
             try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !Task.isCancelled else { return }
 
             do {
                 let capture: ScreenshotCaptureResult
@@ -213,9 +273,13 @@ final class AppCoordinator: ObservableObject {
                     )
                 }
 
+                guard !Task.isCancelled else { return }
+
                 if self.settings.playScreenshotSound {
                     self.playShutterSound()
                 }
+
+                self.restoreHiddenAuxiliaryWindows()
 
                 if self.settings.quickExportScreenshotEnabled {
                     await self.performQuickScreenshotExport(capture: capture)
@@ -223,6 +287,8 @@ final class AppCoordinator: ObservableObject {
                     self.openScreenshotPreviewWindow(capture: capture)
                 }
             } catch {
+                guard !Task.isCancelled else { return }
+                self.restoreHiddenAuxiliaryWindows()
                 let detail = error.localizedDescription
                 self.lastError = "Gagal mengambil screenshot: \(detail)"
                 self.sessionState = .idle
@@ -247,7 +313,7 @@ final class AppCoordinator: ObservableObject {
         sessionState = .idle
         syncMenuBar()
 
-        controller.show(
+        let nextCascade = controller.show(
             capture: capture,
             settings: settings,
             exportEngine: screenshotExportEngine,
@@ -270,7 +336,7 @@ final class AppCoordinator: ObservableObject {
                 }
             }
         )
-        lastScreenshotCascadePoint = controller.currentTopLeftPoint
+        lastScreenshotCascadePoint = nextCascade
     }
 
     private func performQuickScreenshotExport(capture: ScreenshotCaptureResult) async {
@@ -382,6 +448,7 @@ final class AppCoordinator: ObservableObject {
         menuBarController?.closePopover()
         clickHighlightOverlay.stop()
         overlayController.close()
+        restoreHiddenAuxiliaryWindows()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -421,9 +488,12 @@ final class AppCoordinator: ObservableObject {
 
     func cancelSession() {
         countdownHUD.cancel()
+        screenshotCaptureTask?.cancel()
+        screenshotCaptureTask = nil
         captureEngine.abort()
         clickHighlightOverlay.stop()
         overlayController.close()
+        restoreHiddenAuxiliaryWindows()
         sessionState = .idle
         elapsedSeconds = 0
         syncMenuBar()
@@ -518,6 +588,7 @@ final class AppCoordinator: ObservableObject {
         overlayController.onStartScrollCapture = { [weak self] in
             guard let self else { return }
             self.overlayController.close()
+            self.restoreHiddenAuxiliaryWindows()
             self.sessionState = .idle
             self.lastError = "Scrolling Screenshot akan tersedia pada Milestone 3."
             self.syncMenuBar()
@@ -576,7 +647,7 @@ final class AppCoordinator: ObservableObject {
         }
         let displayID = overlayController.targetDisplayID
         let rect = overlayController.selectionRect
-        let excludedIDs = overlayController.excludedWindowIDs
+        let excludedIDs = allExcludedRekordWindowIDs
         let scaleFactor = screen.backingScaleFactor
         let showCursor = settings.showCursor
 

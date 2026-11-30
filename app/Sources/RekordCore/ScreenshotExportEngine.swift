@@ -17,6 +17,9 @@ public struct RGBColor: Equatable, Sendable {
 }
 
 public struct ScreenshotExportOptions: Equatable, Sendable {
+    public static let maxCustomWidth: Int = 16384
+    public static let maxCustomDimension: Int = 25000
+
     public var format: ScreenshotFormat
     public var scaleMode: ExportScaleMode
     public var customWidth: Int
@@ -40,7 +43,7 @@ public struct ScreenshotExportOptions: Equatable, Sendable {
     ) {
         self.format = format
         self.scaleMode = scaleMode
-        self.customWidth = max(1, customWidth)
+        self.customWidth = min(Self.maxCustomWidth, max(1, customWidth))
         self.logicalWidth = max(1, logicalWidth)
         self.nativePixelWidth = max(1, nativePixelWidth)
         self.quality = min(100, max(1, quality))
@@ -60,14 +63,19 @@ public struct ScreenshotExportOptions: Equatable, Sendable {
         case .native2x:
             rawWidth = safeW
         case .custom:
-            rawWidth = max(1, customWidth)
+            rawWidth = min(Self.maxCustomWidth, max(1, customWidth))
         }
-        let targetW = max(1, rawWidth)
-        let targetH: Int
+        var targetW = max(1, rawWidth)
+        var targetH: Int
         if targetW == safeW {
             targetH = safeH
         } else {
             targetH = max(1, Int(round(Double(targetW) * Double(safeH) / Double(safeW))))
+        }
+        if scaleMode == .custom && targetH > Self.maxCustomDimension {
+            let ratio = Double(Self.maxCustomDimension) / Double(targetH)
+            targetH = Self.maxCustomDimension
+            targetW = max(1, Int(round(Double(targetW) * ratio)))
         }
         return (targetW, targetH)
     }
@@ -162,21 +170,38 @@ public final class ScreenshotExportEngine: @unchecked Sendable {
             return image
         }
 
-        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        let targetColorSpace = colorSpace.supportsOutput ? colorSpace : CGColorSpace(name: CGColorSpace.sRGB)!
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        let preferredColorSpace: CGColorSpace
+        if let srcCS = image.colorSpace, srcCS.model == .rgb, srcCS.supportsOutput {
+            preferredColorSpace = srcCS
+        } else {
+            preferredColorSpace = sRGB
+        }
         let bitmapInfo: UInt32 = (opaqueBackground != nil)
             ? CGImageAlphaInfo.noneSkipLast.rawValue
             : CGImageAlphaInfo.premultipliedLast.rawValue
 
-        guard let ctx = CGContext(
+        // Wide/extended color spaces (e.g. extendedSRGB) report supportsOutput == true
+        // yet reject 8-bit integer CGContext creation; fall back cleanly to 8-bit sRGB.
+        let context = CGContext(
             data: nil,
             width: w,
             height: h,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: targetColorSpace,
+            space: preferredColorSpace,
             bitmapInfo: bitmapInfo
-        ) else {
+        ) ?? CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: sRGB,
+            bitmapInfo: bitmapInfo
+        )
+
+        guard let ctx = context else {
             return nil
         }
 

@@ -567,6 +567,48 @@ struct RekordTestRunner {
                 let letterBox = letterPage1.getBoxRect(.mediaBox)
                 try expect(letterDoc.numberOfPages >= 4, "expected >=4 Letter pages, got \(letterDoc.numberOfPages)")
                 try expect(abs(letterBox.width - 612) < 1 && abs(letterBox.height - 792) < 1, "Letter mediaBox \(letterBox)")
+            }),
+            ("ScreenshotExportOptions clamps extreme customWidth to safe ceiling (<= 16384)", {
+                let opts = ScreenshotExportOptions(
+                    format: .png, scaleMode: .custom, customWidth: 144_000, logicalWidth: 800, nativePixelWidth: 1600
+                )
+                try expect(opts.customWidth <= ScreenshotExportOptions.maxCustomWidth, "customWidth \(opts.customWidth) exceeded max \(ScreenshotExportOptions.maxCustomWidth)")
+                let resolved = opts.resolvedTargetSize(sourcePixelWidth: 1600, sourcePixelHeight: 1000)
+                try expect(resolved.width <= ScreenshotExportOptions.maxCustomWidth, "resolved width \(resolved.width)")
+                try expect(resolved.height <= ScreenshotExportOptions.maxCustomDimension, "resolved height \(resolved.height)")
+            }),
+            ("ScreenshotExportEngine handles extendedSRGB color space images cleanly when scaling and exporting JPG", {
+                guard let extCS = CGColorSpace(name: CGColorSpace.extendedSRGB) else {
+                    throw TestFailure(description: "extendedSRGB unavailable")
+                }
+                guard let floatCtx = CGContext(
+                    data: nil, width: 120, height: 80,
+                    bitsPerComponent: 32, bytesPerRow: 0, space: extCS,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                ) else {
+                    throw TestFailure(description: "failed to create 32-bit float extendedSRGB CGContext")
+                }
+                floatCtx.setFillColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1.0)
+                floatCtx.fill(CGRect(x: 0, y: 0, width: 120, height: 80))
+                guard let hdrImg = floatCtx.makeImage() else {
+                    throw TestFailure(description: "failed to make extendedSRGB CGImage")
+                }
+
+                let scaled = ScreenshotExportEngine.scaleImage(hdrImg, targetWidth: 60, targetHeight: 40, opaqueBackground: .white)
+                try expect(scaled != nil && scaled!.width == 60 && scaled!.height == 40, "expected extendedSRGB scaleImage fallback to succeed")
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordExtSRGB-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let engine = ScreenshotExportEngine()
+                let jpgURL = tempDir.appendingPathComponent("ext.jpg")
+                let res = try await engine.export(
+                    image: hdrImg, logicalSize: CGSize(width: 60, height: 40),
+                    displayScaleFactor: 2.0, outputURL: jpgURL,
+                    options: ScreenshotExportOptions(format: .jpg, scaleMode: .logical1x, logicalWidth: 60, nativePixelWidth: 120, quality: 85)
+                )
+                try expect(res.fileSize > 100, "expected valid JPG from extendedSRGB source")
             })
         ]
 

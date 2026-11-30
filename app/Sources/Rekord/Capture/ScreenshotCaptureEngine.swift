@@ -142,18 +142,25 @@ final class ScreenshotCaptureEngine: Sendable {
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let filterScale = CGFloat(filter.pointPixelScale)
         let effectiveScale = filterScale > 0 ? filterScale : max(1.0, scaleFactor)
-        let contentSize = filter.contentRect.size.width > 0 && filter.contentRect.size.height > 0
-            ? filter.contentRect.size
-            : scWindow.frame.size
 
         let config = SCStreamConfiguration()
         config.ignoreShadowsSingleWindow = !includeShadow
         config.shouldBeOpaque = false
         config.showsCursor = showCursor
         config.capturesAudio = false
+        config.captureResolution = .best
         config.scalesToFit = false
-        config.width = max(1, Int(round(contentSize.width * effectiveScale)))
-        config.height = max(1, Int(round(contentSize.height * effectiveScale)))
+
+        // Only pin explicit width/height when shadow framing is disabled;
+        // when includeShadow == true, leave default sizing so ScreenCaptureKit allocates
+        // full native Retina pixels including macOS drop-shadow margins without downscaling.
+        if !includeShadow {
+            let contentSize = filter.contentRect.size.width > 0 && filter.contentRect.size.height > 0
+                ? filter.contentRect.size
+                : scWindow.frame.size
+            config.width = max(1, Int(round(contentSize.width * effectiveScale)))
+            config.height = max(1, Int(round(contentSize.height * effectiveScale)))
+        }
 
         let cgImage: CGImage
         do {

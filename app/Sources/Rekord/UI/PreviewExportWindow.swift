@@ -10,6 +10,22 @@ final class PreviewExportWindowController: NSObject, NSWindowDelegate {
     private var viewModel: PreviewExportViewModel?
     var onCloseCleanup: ((URL) -> Void)?
 
+    var windowNumber: Int? {
+        window?.windowNumber
+    }
+
+    var isVisible: Bool {
+        window?.isVisible ?? false
+    }
+
+    func hideTemporarily() {
+        window?.orderOut(nil)
+    }
+
+    func restoreAfterCapture() {
+        window?.orderBack(nil)
+    }
+
     func show(
         recording: RecordingResult,
         settings: AppSettings,

@@ -55,6 +55,10 @@ final class MenuBarController: NSObject {
             button.title = " \(sec)"
             button.image = NSImage(systemSymbolName: "timer", accessibilityDescription: "Countdown")
             button.contentTintColor = .systemOrange
+        case .capturingScreenshot:
+            button.title = " …"
+            button.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "Capturing")
+            button.contentTintColor = .systemBlue
         case .recording:
             button.title = " " + RecordingTimeline.formatDuration(elapsed)
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")
@@ -362,6 +366,14 @@ private struct MenuBarPopoverView: View {
                 Spacer()
                 Button("Batal") { coordinator.cancelSession() }
                     .controlSize(.small)
+            }
+
+        case .capturingScreenshot:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Mengambil screenshot…")
+                    .font(.system(size: 12.5, weight: .medium))
+                Spacer()
             }
 
         case .recording, .paused:

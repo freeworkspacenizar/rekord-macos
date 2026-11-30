@@ -6,6 +6,22 @@ import RekordCore
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
+    var windowNumber: Int? {
+        window?.windowNumber
+    }
+
+    var isVisible: Bool {
+        window?.isVisible ?? false
+    }
+
+    func hideTemporarily() {
+        window?.orderOut(nil)
+    }
+
+    func restoreAfterCapture() {
+        window?.orderBack(nil)
+    }
+
     func show(settings: AppSettings, permissions: PermissionsManager) {
         permissions.refresh()
 

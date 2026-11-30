@@ -13,20 +13,32 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
         window?.windowNumber
     }
 
-    var currentTopLeftPoint: NSPoint? {
-        guard let frame = window?.frame else { return nil }
-        return NSPoint(x: frame.minX, y: frame.maxY)
+    var isVisible: Bool {
+        window?.isVisible ?? false
     }
 
+    func hideTemporarily() {
+        window?.orderOut(nil)
+    }
+
+    func restoreAfterCapture(bringToFront: Bool = false) {
+        if bringToFront {
+            window?.orderFrontRegardless()
+        } else {
+            window?.orderBack(nil)
+        }
+    }
+
+    @discardableResult
     func show(
         capture: ScreenshotCaptureResult,
         settings: AppSettings,
         exportEngine: ScreenshotExportEngine,
-        cascadeFrom previousTopLeft: NSPoint? = nil,
+        cascadeFrom previousNextCascadePoint: NSPoint? = nil,
         onExportCompleted: @escaping (URL, Int64, ScreenshotFormat, CGImage) -> Void,
         onCopyToClipboard: @escaping (CGImage, URL?, ScreenshotFormat) -> Void,
         onWindowClosed: @escaping (UUID) -> Void
-    ) {
+    ) -> NSPoint {
         self.onWindowClosed = onWindowClosed
 
         let vm = ScreenshotPreviewViewModel(
@@ -52,15 +64,19 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
         win.isReleasedWhenClosed = false
         win.appearance = NSAppearance(named: .darkAqua)
 
-        if let previousTopLeft {
-            win.cascadeTopLeft(from: previousTopLeft)
+        let nextCascadePoint: NSPoint
+        if let previousNextCascadePoint {
+            nextCascadePoint = win.cascadeTopLeft(from: previousNextCascadePoint)
         } else {
             win.center()
+            let currentTopLeft = NSPoint(x: win.frame.minX, y: win.frame.maxY)
+            nextCascadePoint = NSPoint(x: currentTopLeft.x + 28, y: currentTopLeft.y - 28)
         }
 
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.window = win
+        return nextCascadePoint
     }
 
     func close() {
@@ -124,6 +140,7 @@ final class ScreenshotPreviewViewModel: ObservableObject {
     @Published var statusBanner: String?
     @Published var errorMessage: String?
 
+    private var lastExportedClipboardImage: CGImage?
     private let onExportCompleted: (URL, Int64, ScreenshotFormat, CGImage) -> Void
     private let onCopyToClipboard: (CGImage, URL?, ScreenshotFormat) -> Void
     private let onRequestClose: () -> Void
@@ -154,7 +171,8 @@ final class ScreenshotPreviewViewModel: ObservableObject {
     }
 
     var currentExportOptions: ScreenshotExportOptions {
-        let parsedCustom = max(1, Int(customWidthText) ?? settings.defaultScreenshotCustomWidth)
+        let rawCustom = Int(customWidthText) ?? settings.defaultScreenshotCustomWidth
+        let parsedCustom = min(ScreenshotExportOptions.maxCustomWidth, max(1, rawCustom))
         let clampedQuality = min(format.maxQuality, max(1, quality))
         return ScreenshotExportOptions(
             format: format,
@@ -231,21 +249,29 @@ final class ScreenshotPreviewViewModel: ObservableObject {
                     options: options
                 )
 
+                let clipboardImage = ScreenshotExportEngine.scaleImage(
+                    image,
+                    targetWidth: Int(result.outputPixelSize.width),
+                    targetHeight: Int(result.outputPixelSize.height),
+                    opaqueBackground: selectedFormat == .jpg ? options.jpegBackgroundColor : nil
+                ) ?? image
+
                 exportedURL = result.url
                 exportedFormat = selectedFormat
                 exportedFileSize = result.fileSize
+                lastExportedClipboardImage = clipboardImage
                 warningBanner = result.warningMessage
                 isExporting = false
 
                 let shouldCopy = copyToClipboard || settings.autoCopyToClipboard
                 if shouldCopy {
-                    onCopyToClipboard(image, result.url, selectedFormat)
+                    onCopyToClipboard(clipboardImage, result.url, selectedFormat)
                     statusBanner = "\(selectedFormat.rawValue) tersimpan & disalin ke clipboard (\(Self.formatBytes(result.fileSize)))"
                 } else {
                     statusBanner = "\(selectedFormat.rawValue) tersimpan: \(result.url.lastPathComponent) (\(Self.formatBytes(result.fileSize)))"
                 }
 
-                onExportCompleted(result.url, result.fileSize, selectedFormat, image)
+                onExportCompleted(result.url, result.fileSize, selectedFormat, clipboardImage)
             } catch {
                 isExporting = false
                 errorMessage = error.localizedDescription
@@ -261,7 +287,8 @@ final class ScreenshotPreviewViewModel: ObservableObject {
 
     func copyExportedAgain() {
         let fmt = exportedFormat ?? format
-        onCopyToClipboard(capture.cgImage, exportedURL, fmt)
+        let img = lastExportedClipboardImage ?? capture.cgImage
+        onCopyToClipboard(img, exportedURL, fmt)
         statusBanner = "\(fmt.rawValue) disalin ulang ke clipboard!"
     }
 
