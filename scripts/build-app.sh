@@ -108,7 +108,7 @@ ${ARCH_PRIORITY_XML}    </array>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Rekord membutuhkan izin Screen Recording untuk merekam area layar yang kamu pilih dan mengonversinya ke WebP atau GIF.</string>
+    <string>Rekord membutuhkan izin Screen Recording untuk menangkap screenshot (PNG, JPG, WebP, AVIF, PDF) dan merekam area layar ke WebP, GIF, atau MP4.</string>
 </dict>
 </plist>
 PLIST
