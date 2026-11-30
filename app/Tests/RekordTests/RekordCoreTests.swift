@@ -1,0 +1,288 @@
+import Foundation
+import CoreMedia
+import RekordCore
+
+private struct TestFailure: Error, CustomStringConvertible {
+    let description: String
+}
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String, file: String = #fileID, line: Int = #line) throws {
+    if !condition() {
+        throw TestFailure(description: "\(file):\(line): \(message)")
+    }
+}
+
+private func runTest(_ name: String, body: () async throws -> Void) async -> Bool {
+    do {
+        try await body()
+        print("  PASS  \(name)")
+        return true
+    } catch {
+        print("  FAIL  \(name) -> \(error)")
+        return false
+    }
+}
+
+@main
+struct RekordTestRunner {
+    static func main() async {
+        print("Running RekordCore test suite...")
+        var passed = 0
+        var failed = 0
+
+        let cases: [(String, () async throws -> Void)] = [
+            ("Even pixel dimension aligns odd values down", {
+                try expect(CaptureGeometry.evenPixelDimension(801.9) == 800, "801.9 -> 800")
+                try expect(CaptureGeometry.evenPixelDimension(800.0) == 800, "800.0 -> 800")
+                try expect(CaptureGeometry.evenPixelDimension(1.0) == 2, "1.0 -> 2")
+            }),
+            ("ScreenCaptureKit sourceRect flips Y-axis from AppKit origin", {
+                let appKitRect = CGRect(x: 50, y: 100, width: 400, height: 300)
+                let scRect = CaptureGeometry.screenCaptureSourceRect(
+                    appKitLocalRect: appKitRect,
+                    displaySizePoints: CGSize(width: 1440, height: 1000)
+                )
+                try expect(scRect == CGRect(x: 50, y: 600, width: 400, height: 300), "got \(scRect)")
+            }),
+            ("Apply 16:9 aspect ratio clamps inside bounds", {
+                let bounds = CGRect(x: 0, y: 0, width: 1280, height: 800)
+                let initial = CGRect(x: 200, y: 200, width: 640, height: 640)
+                let result = CaptureGeometry.applyAspectRatio(.ratio16x9, to: initial, within: bounds)
+                try expect(abs((result.width / result.height) - (16.0 / 9.0)) < 0.02, "ratio mismatch \(result)")
+                try expect(bounds.contains(result), "outside bounds \(result)")
+            }),
+            ("Resize works for both free and aspect-locked modes", {
+                let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+                let initial = CGRect(x: 200, y: 200, width: 400, height: 400)
+
+                let freeResized = CaptureGeometry.resize(
+                    rect: initial,
+                    handle: .bottomRight,
+                    delta: CGSize(width: 100, height: -50),
+                    aspectRatio: .free,
+                    within: bounds
+                )
+                try expect(abs(freeResized.width - 500) <= 1, "free width \(freeResized)")
+                try expect(abs(freeResized.height - 450) <= 1, "free height \(freeResized)")
+
+                let squareResized = CaptureGeometry.resize(
+                    rect: initial,
+                    handle: .topRight,
+                    delta: CGSize(width: 100, height: 20),
+                    aspectRatio: .ratio1x1,
+                    within: bounds
+                )
+                try expect(abs(squareResized.width - squareResized.height) <= 1, "square \(squareResized)")
+            }),
+            ("Pan locks dimensions and clamps inside display edge", {
+                let bounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+                let initial = CGRect(x: 700, y: 500, width: 250, height: 200)
+                let panned = CaptureGeometry.pan(rect: initial, by: CGSize(width: 300, height: 300), within: bounds)
+                try expect(panned.size == initial.size, "size changed")
+                try expect(panned.maxX == 1000 && panned.maxY == 800, "not clamped \(panned)")
+            }),
+            ("RecordingTimeline removes paused gaps contiguously", {
+                var timeline = RecordingTimeline()
+                let t0 = CMTime(seconds: 10.0, preferredTimescale: 600)
+                let t1 = CMTime(seconds: 11.0, preferredTimescale: 600)
+                let tPause1 = CMTime(seconds: 11.5, preferredTimescale: 600)
+                let tPause2 = CMTime(seconds: 14.0, preferredTimescale: 600)
+                let tResume = CMTime(seconds: 15.0, preferredTimescale: 600)
+                let tAfter = CMTime(seconds: 16.0, preferredTimescale: 600)
+
+                try expect(abs(CMTimeGetSeconds(timeline.processFramePTS(t0)!) - 0.0) < 0.001, "t0")
+                try expect(abs(CMTimeGetSeconds(timeline.processFramePTS(t1)!) - 1.0) < 0.001, "t1")
+
+                timeline.pause()
+                try expect(timeline.processFramePTS(tPause1) == nil, "pause1 nil")
+                try expect(timeline.processFramePTS(tPause2) == nil, "pause2 nil")
+
+                timeline.resume()
+                try expect(abs(CMTimeGetSeconds(timeline.processFramePTS(tResume)!) - 1.5) < 0.001, "resume")
+                try expect(abs(CMTimeGetSeconds(timeline.processFramePTS(tAfter)!) - 2.5) < 0.001, "after")
+                try expect(abs(timeline.recordedDurationSeconds - 2.5) < 0.001, "recordedDuration")
+            }),
+            ("Duration formatting produces MM:SS and MM:SS.d", {
+                try expect(RecordingTimeline.formatDuration(65.4) == "01:05", "MM:SS")
+                try expect(RecordingTimeline.formatDuration(65.4, includeTenths: true) == "01:05.4", "MM:SS.d")
+            }),
+            ("GIF CLI arguments include 2-pass palettegen/paletteuse and trim", {
+                let input = URL(fileURLWithPath: "/tmp/in.mov")
+                let output = URL(fileURLWithPath: "/tmp/out.gif")
+                let trim = TrimRange(start: 1.5, end: 4.5, totalDuration: 8.0)
+                let options = ExportOptions(
+                    fps: 20,
+                    scaleMode: .logical1x,
+                    logicalWidth: 641,
+                    nativePixelWidth: 1282,
+                    quality: .balanced,
+                    loopForever: true,
+                    trimRange: trim,
+                    totalDuration: 8.0
+                )
+
+                let args = ExportEngine.buildGifArguments(inputURL: input, outputURL: output, options: options)
+                try expect(args.contains("-ss") && args.contains("1.500"), "trim start")
+                try expect(args.contains("-t") && args.contains("3.000"), "trim dur")
+                try expect(args.contains("-loop") && args.contains("0"), "loop forever")
+
+                guard let filterIdx = args.firstIndex(of: "-filter_complex") else {
+                    throw TestFailure(description: "missing -filter_complex")
+                }
+                let filter = args[filterIdx + 1]
+                try expect(filter.contains("fps=20,scale=640:-2:flags=lanczos"), "scale \(filter)")
+                try expect(filter.contains("palettegen=max_colors=256:stats_mode=diff"), "palettegen")
+                try expect(filter.contains("paletteuse=dither=sierra2_4a:diff_mode=rectangle"), "paletteuse")
+            }),
+            ("Progress line parser computes 0..1 fraction", {
+                let p = ExportEngine.parseProgressFraction(line: "out_time_us=2500000", expectedDuration: 5.0)
+                try expect(p != nil && abs(p! - 0.5) < 0.001, "progress 0.5")
+                try expect(ExportEngine.parseProgressFraction(line: "progress=end", expectedDuration: 5.0) == 1.0, "progress end")
+                try expect(ExportEngine.parseProgressFraction(line: "frame=12", expectedDuration: 5.0) == nil, "ignore frame")
+            }),
+            ("WebP CLI arguments include libwebp_anim and quality preset", {
+                let input = URL(fileURLWithPath: "/tmp/in.mov")
+                let output = URL(fileURLWithPath: "/tmp/out.webp")
+                let options = ExportOptions(
+                    format: .webp,
+                    fps: 15,
+                    scaleMode: .logical1x,
+                    logicalWidth: 640,
+                    nativePixelWidth: 1280,
+                    quality: .balanced,
+                    loopForever: true,
+                    totalDuration: 3.0
+                )
+                let args = ExportEngine.buildWebPArguments(inputURL: input, outputURL: output, options: options)
+                try expect(args.contains("libwebp_anim"), "missing libwebp_anim")
+                try expect(args.contains("-q:v") && args.contains("75"), "missing q=75")
+                try expect(args.contains("-loop") && args.contains("0"), "missing loop 0")
+            }),
+            ("End-to-end GIF and WebP conversion using compiled minimal FFmpeg binary", {
+                let workspaceRoot = URL(fileURLWithPath: #filePath)
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                let ffmpegURL = workspaceRoot.appendingPathComponent("vendor/ffmpeg/ffmpeg")
+                try expect(FileManager.default.isExecutableFile(atPath: ffmpegURL.path), "missing \(ffmpegURL.path)")
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordTests-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let sampleVideo = tempDir.appendingPathComponent("sample.mp4")
+                let outputGif = tempDir.appendingPathComponent("output.gif")
+                let outputWebP = tempDir.appendingPathComponent("output.webp")
+
+                let gen = Process()
+                gen.executableURL = ffmpegURL
+                gen.standardInput = FileHandle.nullDevice
+                gen.arguments = [
+                    "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=1.5",
+                    "-c:v", "h264_videotoolbox", "-pix_fmt", "yuv420p",
+                    sampleVideo.path
+                ]
+                try gen.run()
+                gen.waitUntilExit()
+                try expect(gen.terminationStatus == 0, "sample mp4 generation failed")
+
+                let engine = ExportEngine(ffmpegBinaryURL: ffmpegURL)
+                let trim = TrimRange(start: 0.2, end: 1.2, totalDuration: 1.5)
+
+                final class ProgressTracker: @unchecked Sendable {
+                    private let lock = NSLock()
+                    var maxProgress: Double = 0
+                    func record(_ p: Double) {
+                        lock.lock()
+                        maxProgress = max(maxProgress, p)
+                        lock.unlock()
+                    }
+                }
+                let gifTracker = ProgressTracker()
+                let gifOpts = ExportOptions(
+                    format: .gif,
+                    fps: 15,
+                    scaleMode: .logical1x,
+                    logicalWidth: 320,
+                    nativePixelWidth: 640,
+                    quality: .balanced,
+                    loopForever: true,
+                    trimRange: trim,
+                    totalDuration: 1.5
+                )
+                let gifURL = try await engine.exportAnimation(inputURL: sampleVideo, outputURL: outputGif, options: gifOpts) { p in
+                    gifTracker.record(p)
+                }
+                let gifData = try Data(contentsOf: gifURL)
+                try expect(gifData.count > 500, "gif too small: \(gifData.count)")
+                try expect(String(data: gifData.prefix(6), encoding: .ascii) == "GIF89a", "invalid gif header")
+                try expect(gifTracker.maxProgress >= 0.99, "gif progress incomplete")
+
+                let webpTracker = ProgressTracker()
+                let webpOpts = ExportOptions(
+                    format: .webp,
+                    fps: 15,
+                    scaleMode: .logical1x,
+                    logicalWidth: 320,
+                    nativePixelWidth: 640,
+                    quality: .balanced,
+                    loopForever: true,
+                    trimRange: trim,
+                    totalDuration: 1.5
+                )
+                let webpURL = try await engine.exportAnimation(inputURL: sampleVideo, outputURL: outputWebP, options: webpOpts) { p in
+                    webpTracker.record(p)
+                }
+                let webpData = try Data(contentsOf: webpURL)
+                try expect(webpData.count > 500, "webp too small: \(webpData.count)")
+                try expect(String(data: webpData.prefix(4), encoding: .ascii) == "RIFF", "invalid webp RIFF header")
+                try expect(String(data: webpData.subdata(in: 8..<12), encoding: .ascii) == "WEBP", "invalid webp WEBP tag")
+                try expect(webpData.count < gifData.count, "expected webp (\(webpData.count)) smaller than gif (\(gifData.count))")
+                try expect(webpTracker.maxProgress >= 0.99, "webp progress incomplete")
+            }),
+            ("Settings persist and generate unique collision-free filenames", {
+                let suiteName = "com.rekord.tests.\(UUID().uuidString)"
+                guard let defaults = UserDefaults(suiteName: suiteName) else {
+                    throw TestFailure(description: "failed to create UserDefaults suite")
+                }
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+
+                let tempOut = FileManager.default.temporaryDirectory.appendingPathComponent("RekordOut-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: tempOut) }
+
+                let settings = AppSettings(defaults: defaults)
+                settings.quickExportEnabled = true
+                settings.defaultFPS = 24
+                settings.countdownSeconds = 3
+                settings.outputDirectoryPath = tempOut.path
+
+                let reloaded = AppSettings(defaults: defaults)
+                try expect(reloaded.quickExportEnabled == true, "quickExportEnabled")
+                try expect(reloaded.defaultFPS == 24, "defaultFPS")
+                try expect(reloaded.countdownSeconds == 3, "countdownSeconds")
+
+                let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+                let first = try reloaded.makeOutputFileURL(fileExtension: "gif", date: fixedDate)
+                try Data("x".utf8).write(to: first)
+                let second = try reloaded.makeOutputFileURL(fileExtension: "gif", date: fixedDate)
+                try expect(first.lastPathComponent != second.lastPathComponent, "collision")
+                try expect(second.lastPathComponent.hasSuffix("_2.gif"), "suffix _2")
+            })
+        ]
+
+        for (name, body) in cases {
+            if await runTest(name, body: body) {
+                passed += 1
+            } else {
+                failed += 1
+            }
+        }
+
+        print("Results: \(passed) passed, \(failed) failed")
+        if failed > 0 {
+            exit(1)
+        }
+    }
+}
