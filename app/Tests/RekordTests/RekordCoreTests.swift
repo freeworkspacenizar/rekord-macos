@@ -773,6 +773,103 @@ struct RekordTestRunner {
                     options: ScreenshotExportOptions(format: .pdf, scaleMode: .native2x, logicalWidth: Int(padOut.logicalSize.width), nativePixelWidth: padOut.cgImage.width, pdfPageSize: .autoFit)
                 )
                 try expect(pdfRes.fileSize > 500, "annotated PDF size")
+            }),
+            ("AnnotationRenderer transparency-layer shadow preserves backdrop behind transparent Window Capture + transparent padding flattens to white in JPG", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                // Simulate transparent Window Capture: transparent outer 40px ring, solid blue inner window
+                let w = 200, h = 200
+                guard let ctx = CGContext(
+                    data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "win ctx") }
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+                ctx.fill(CGRect(x: 40, y: 40, width: 120, height: 120))
+                let winImg = ctx.makeImage()!
+
+                func sampleRGBA(_ img: CGImage, x: Int, yFromTop: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+                    var px = [UInt8](repeating: 0, count: 4)
+                    let sCtx = CGContext(
+                        data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    )!
+                    let cgY = img.height - 1 - yFromTop
+                    sCtx.draw(img, in: CGRect(x: -x, y: -cgY, width: img.width, height: img.height))
+                    return (px[0], px[1], px[2], px[3])
+                }
+
+                // 1. Solid White backdrop + shadowEnabled must NOT paint solid black behind transparent window margin
+                var whiteBgDoc = AnnotationDocument()
+                whiteBgDoc.setBackground(AnnotationBackgroundConfig(
+                    padding: .small, cornerRadius: 12, shadowEnabled: true, backdrop: .solidWhite
+                ))
+                let whiteOut = AnnotationRenderer.render(
+                    baseImage: winImg, logicalSize: CGSize(width: 100, height: 100),
+                    displayScaleFactor: 2.0, document: whiteBgDoc, baseHasAlpha: true
+                )
+                // Padding = 24 pt * 2x = 48 px; pixel (76, 54) is 28px from left & 6px from top of imageRect
+                // — strictly inside the 24px roundedRect yet inside the 40px transparent window margin.
+                let marginPx = sampleRGBA(whiteOut.cgImage, x: 76, yFromTop: 54)
+                try expect(marginPx.0 > 200 && marginPx.1 > 200 && marginPx.2 > 200, "expected white backdrop showing through transparent window margin, got \(marginPx)")
+
+                // 2. Transparent padding exported to JPG must flatten cleanly to solid white
+                var transPadDoc = AnnotationDocument()
+                transPadDoc.setBackground(AnnotationBackgroundConfig(
+                    padding: .small, cornerRadius: 12, shadowEnabled: false, backdrop: .transparent
+                ))
+                let transOut = AnnotationRenderer.render(
+                    baseImage: winImg, logicalSize: CGSize(width: 100, height: 100),
+                    displayScaleFactor: 2.0, document: transPadDoc, baseHasAlpha: true
+                )
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordTransPad-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+                let jpgRes = try await ScreenshotExportEngine().export(
+                    image: transOut.cgImage, logicalSize: transOut.logicalSize, displayScaleFactor: 2.0,
+                    outputURL: tempDir.appendingPathComponent("trans_pad.jpg"),
+                    options: ScreenshotExportOptions(format: .jpg, scaleMode: .native2x, logicalWidth: Int(transOut.logicalSize.width), nativePixelWidth: transOut.cgImage.width, quality: 90)
+                )
+                guard let jpgSrc = CGImageSourceCreateWithURL(jpgRes.url as CFURL, nil),
+                      let decoded = CGImageSourceCreateImageAtIndex(jpgSrc, 0, nil) else {
+                    throw TestFailure(description: "decode trans_pad.jpg")
+                }
+                let outerCorner = sampleRGBA(decoded, x: 4, yFromTop: 4)
+                try expect(outerCorner.0 > 240 && outerCorner.1 > 240 && outerCorner.2 > 240, "transparent padding should flatten to white in JPG, got \(outerCorner)")
+            }),
+            ("AnnotationDocument remaps existing annotations when Crop is applied or reset so Blur/Arrows stay anchored", {
+                var doc = AnnotationDocument()
+                let blur = AnnotationItem(
+                    kind: .blur(rect: CGRect(x: 0.5, y: 0.5, width: 0.2, height: 0.2), style: .pixelate, intensity: 1.0)
+                )
+                let arrow = AnnotationItem(
+                    kind: .arrow(start: CGPoint(x: 0.5, y: 0.5), end: CGPoint(x: 0.7, y: 0.7)),
+                    color: .red, strokeSize: .medium
+                )
+                doc.addItem(blur)
+                doc.addItem(arrow)
+
+                // Crop to [0.4..0.8, 0.4..0.8] (size 0.4 x 0.4):
+                // Base [0.5..0.7] maps to [(0.5-0.4)/0.4 = 0.25 .. (0.7-0.4)/0.4 = 0.75] -> width 0.5
+                doc.setCropRect(CGRect(x: 0.4, y: 0.4, width: 0.4, height: 0.4))
+                if case .blur(let remappedRect, _, _) = doc.items[0].kind {
+                    try expect(abs(remappedRect.minX - 0.25) < 0.001 && abs(remappedRect.minY - 0.25) < 0.001, "remapped blur origin \(remappedRect)")
+                    try expect(abs(remappedRect.width - 0.5) < 0.001 && abs(remappedRect.height - 0.5) < 0.001, "remapped blur size \(remappedRect)")
+                } else {
+                    throw TestFailure(description: "expected blur item")
+                }
+
+                // Reset crop back to full image -> remaps back to original [0.5..0.7]
+                doc.setCropRect(nil)
+                if case .blur(let restoredRect, _, _) = doc.items[0].kind {
+                    try expect(abs(restoredRect.minX - 0.5) < 0.001 && abs(restoredRect.width - 0.2) < 0.001, "restored blur \(restoredRect)")
+                } else {
+                    throw TestFailure(description: "expected blur item")
+                }
+                if case .arrow(let s, let e) = doc.items[1].kind {
+                    try expect(abs(s.x - 0.5) < 0.001 && abs(e.x - 0.7) < 0.001, "restored arrow \(s)->\(e)")
+                } else {
+                    throw TestFailure(description: "expected arrow item")
+                }
             })
         ]
 

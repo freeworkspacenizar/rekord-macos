@@ -183,7 +183,7 @@ public enum AnnotationRenderer {
             }
         }
 
-        // 3b. Screenshot with optional rounded corners & drop-shadow
+        // 3b. Screenshot with optional rounded corners & alpha-preserving transparency-layer drop-shadow
         let cornerRadiusPx = bg.isActive
             ? min(bg.cornerRadius * effectiveScale, min(cgImgRect.width, cgImgRect.height) * 0.5)
             : 0
@@ -193,29 +193,30 @@ public enum AnnotationRenderer {
             cornerHeight: cornerRadiusPx,
             transform: nil
         )
+        let shouldDrawShadow = bg.isActive && bg.shadowEnabled && bg.padding != .none
 
-        if bg.isActive && bg.shadowEnabled && bg.padding != .none {
-            ctx.saveGState()
+        ctx.saveGState()
+        if shouldDrawShadow {
             ctx.setShadow(
                 offset: CGSize(width: 0, height: -10 * effectiveScale),
                 blur: 28 * effectiveScale,
                 color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.42)
             )
-            ctx.addPath(roundedPath)
-            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
-            ctx.fillPath()
-            ctx.restoreGState()
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         }
-
-        ctx.saveGState()
         if cornerRadiusPx > 0 {
             ctx.addPath(roundedPath)
             ctx.clip()
         }
         ctx.draw(processedScreenshot, in: cgImgRect)
+        if shouldDrawShadow {
+            ctx.endTransparencyLayer()
+        }
         ctx.restoreGState()
 
-        // Stage 4: Vector Annotations in exact z-order mapped to cropped screenshot coordinates
+        // Stage 4: Vector Annotations in exact z-order clipped cleanly to the screenshot bounds
+        ctx.saveGState()
+        ctx.clip(to: cgImgRect)
         for item in document.items {
             switch item.kind {
             case .blur:
@@ -264,6 +265,7 @@ public enum AnnotationRenderer {
                 )
             }
         }
+        ctx.restoreGState()
 
         let finalImage = ctx.makeImage() ?? processedScreenshot
         let outputHasAlpha: Bool = {
@@ -323,12 +325,12 @@ public enum AnnotationRenderer {
 
         for item in blurItems {
             guard case .blur(let normRect, let style, let intensity) = item.kind else { continue }
-            let clampedNorm = AnnotationDocument.clampNormalizedRect(normRect, minDimension: 0.005)
-            let pxX = clampedNorm.minX * CGFloat(w)
-            let pxW = max(1, clampedNorm.width * CGFloat(w))
-            let pxH = max(1, clampedNorm.height * CGFloat(h))
+            let std = normRect.standardized
+            let pxX = std.minX * CGFloat(w)
+            let pxW = std.width * CGFloat(w)
+            let pxH = std.height * CGFloat(h)
             // Convert top-left normalized Y into CIImage / CGContext bottom-left Y
-            let cgY = CGFloat(h) - (clampedNorm.maxY * CGFloat(h))
+            let cgY = CGFloat(h) - (std.maxY * CGFloat(h))
             let regionRect = CGRect(x: floor(pxX), y: floor(cgY), width: ceil(pxW), height: ceil(pxH))
                 .intersection(fullRect)
             guard !regionRect.isNull && regionRect.width >= 1 && regionRect.height >= 1 else { continue }

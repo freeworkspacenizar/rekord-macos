@@ -310,16 +310,56 @@ public struct AnnotationDocument: Equatable, Sendable {
     }
 
     public mutating func setCropRect(_ rect: CGRect?) {
-        let normalized = rect.map { Self.clampNormalizedRect($0, minDimension: Self.minCropDimension) }
-        if let r = normalized, r.minX <= 0.001 && r.minY <= 0.001 && r.width >= 0.998 && r.height >= 0.998 {
-            if cropRect == nil { return }
-            commitSnapshot()
-            cropRect = nil
-            return
+        let clamped = rect.map { Self.clampNormalizedRect($0, minDimension: Self.minCropDimension) }
+        let normalizedTarget: CGRect?
+        if let r = clamped, r.minX <= 0.001 && r.minY <= 0.001 && r.width >= 0.998 && r.height >= 0.998 {
+            normalizedTarget = nil
+        } else {
+            normalizedTarget = clamped
         }
-        if cropRect == normalized { return }
+
+        if cropRect == normalizedTarget { return }
         commitSnapshot()
-        cropRect = normalized
+
+        let oldCrop = cropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let newCrop = normalizedTarget ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        if !items.isEmpty {
+            items = items.map { Self.remapItem($0, fromCrop: oldCrop, toCrop: newCrop) }
+        }
+        cropRect = normalizedTarget
+    }
+
+    /// Remaps an item's normalized coordinates from `oldCrop` through base-image space into `newCrop`
+    /// so annotations (especially Blur redactions) remain anchored to the exact same underlying pixels.
+    private static func remapItem(_ item: AnnotationItem, fromCrop oldCrop: CGRect, toCrop newCrop: CGRect) -> AnnotationItem {
+        func mapPoint(_ p: CGPoint) -> CGPoint {
+            let baseX = oldCrop.minX + p.x * oldCrop.width
+            let baseY = oldCrop.minY + p.y * oldCrop.height
+            return CGPoint(
+                x: (baseX - newCrop.minX) / max(0.0001, newCrop.width),
+                y: (baseY - newCrop.minY) / max(0.0001, newCrop.height)
+            )
+        }
+        func mapRect(_ r: CGRect) -> CGRect {
+            let p1 = mapPoint(CGPoint(x: r.minX, y: r.minY))
+            let p2 = mapPoint(CGPoint(x: r.maxX, y: r.maxY))
+            return CGRect(x: p1.x, y: p1.y, width: p2.x - p1.x, height: p2.y - p1.y)
+        }
+
+        var copy = item
+        switch item.kind {
+        case .arrow(let start, let end):
+            copy.kind = .arrow(start: mapPoint(start), end: mapPoint(end))
+        case .rectangle(let rect, let radius, let filled):
+            copy.kind = .rectangle(rect: mapRect(rect), cornerRadius: radius, filled: filled)
+        case .blur(let rect, let style, let intensity):
+            copy.kind = .blur(rect: mapRect(rect), style: style, intensity: intensity)
+        case .text(let origin, let text, let fontSize, let pill):
+            copy.kind = .text(origin: mapPoint(origin), text: text, fontSize: fontSize, hasPillBackground: pill)
+        case .numberedStep(let center, let number):
+            copy.kind = .numberedStep(center: mapPoint(center), number: number)
+        }
+        return copy
     }
 
     public mutating func setBackground(_ newBackground: AnnotationBackgroundConfig) {

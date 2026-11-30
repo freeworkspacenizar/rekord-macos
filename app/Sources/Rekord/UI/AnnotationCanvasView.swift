@@ -67,146 +67,151 @@ struct AnnotationToolbarView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            // 8 Core Tools
-            HStack(spacing: 2) {
-                ForEach(AnnotationTool.allCases) { tool in
-                    if tool == .background {
-                        backgroundToolButton
-                    } else {
-                        Button {
-                            selectTool(tool)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: tool.systemImage)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                if editor.activeTool == tool {
-                                    Text(tool.rawValue)
-                                        .font(.system(size: 11, weight: .semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    // 8 Core Tools
+                    HStack(spacing: 2) {
+                        ForEach(AnnotationTool.allCases) { tool in
+                            if tool == .background {
+                                backgroundToolButton
+                            } else {
+                                Button {
+                                    selectTool(tool)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: tool.systemImage)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                        if editor.activeTool == tool {
+                                            Text(tool.rawValue)
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                    }
+                                    .padding(.horizontal, editor.activeTool == tool ? 9 : 7)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(editor.activeTool == tool ? Color(red: 0.16, green: 0.52, blue: 0.98) : Color.clear)
+                                    )
+                                    .foregroundStyle(editor.activeTool == tool ? .white : .white.opacity(0.78))
                                 }
+                                .buttonStyle(.plain)
+                                .help(tool.helpText)
                             }
-                            .padding(.horizontal, editor.activeTool == tool ? 9 : 7)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(editor.activeTool == tool ? Color(red: 0.16, green: 0.52, blue: 0.98) : Color.clear)
-                            )
-                            .foregroundStyle(editor.activeTool == tool ? .white : .white.opacity(0.78))
+                        }
+                    }
+                    .padding(3)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
+
+                    Divider().frame(height: 18).overlay(Color.white.opacity(0.14))
+
+                    // Contextual Tool Options
+                    if editor.activeTool == .crop {
+                        Button("Terapkan Crop") {
+                            onApplyCrop()
                         }
                         .buttonStyle(.plain)
-                        .help(tool.helpText)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color(red: 0.16, green: 0.52, blue: 0.98)))
+                        .foregroundStyle(.white)
+
+                        Button("Reset Crop") {
+                            onResetCrop()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                        .foregroundStyle(.white.opacity(0.85))
+                    } else if editor.activeTool == .blur {
+                        Picker("", selection: $editor.activeBlurStyle) {
+                            ForEach(AnnotationBlurStyle.allCases) { style in
+                                Text(style.rawValue).tag(style)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 130)
+                    } else {
+                        // Quick Color Palette
+                        HStack(spacing: 4) {
+                            ForEach(AnnotationColor.palette, id: \.self) { swatch in
+                                Button {
+                                    editor.activeColor = swatch
+                                    updateSelectedItemColor(swatch)
+                                } label: {
+                                    Circle()
+                                        .fill(swatch.swiftUIColor)
+                                        .frame(width: 15, height: 15)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(
+                                                    editor.activeColor == swatch ? Color.white : Color.white.opacity(0.28),
+                                                    lineWidth: editor.activeColor == swatch ? 2 : 1
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        // Stroke / Size (S / M / L)
+                        HStack(spacing: 2) {
+                            ForEach(AnnotationStrokeSize.allCases) { size in
+                                Button(size.rawValue) {
+                                    editor.activeStrokeSize = size
+                                    updateSelectedItemStroke(size)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .bold))
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(editor.activeStrokeSize == size ? Color.white.opacity(0.22) : Color.clear)
+                                )
+                                .foregroundStyle(editor.activeStrokeSize == size ? .white : .white.opacity(0.65))
+                            }
+                        }
+                        .padding(2)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+
+                        if editor.activeTool == .rectangle {
+                            Button {
+                                editor.activeRectFilled.toggle()
+                            } label: {
+                                Text("Fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(editor.activeRectFilled ? Color.white.opacity(0.24) : Color.white.opacity(0.08)))
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Aktifkan isian semi-transparan pada persegi")
+                        } else if editor.activeTool == .text {
+                            Button {
+                                editor.activeTextPillBackground.toggle()
+                            } label: {
+                                Text("Pill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(editor.activeTextPillBackground ? Color.white.opacity(0.24) : Color.white.opacity(0.08)))
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Latar kapsul kontras di belakang teks")
+                        }
                     }
                 }
             }
-            .padding(3)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Divider().frame(height: 18).overlay(Color.white.opacity(0.14))
 
-            // Contextual Tool Options
-            if editor.activeTool == .crop {
-                Button("Terapkan Crop") {
-                    onApplyCrop()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color(red: 0.16, green: 0.52, blue: 0.98)))
-                .foregroundStyle(.white)
-
-                Button("Reset Crop") {
-                    onResetCrop()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.10)))
-                .foregroundStyle(.white.opacity(0.85))
-            } else if editor.activeTool == .blur {
-                Picker("", selection: $editor.activeBlurStyle) {
-                    ForEach(AnnotationBlurStyle.allCases) { style in
-                        Text(style.rawValue).tag(style)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 130)
-            } else {
-                // Quick Color Palette
-                HStack(spacing: 4) {
-                    ForEach(AnnotationColor.palette, id: \.self) { swatch in
-                        Button {
-                            editor.activeColor = swatch
-                            updateSelectedItemColor(swatch)
-                        } label: {
-                            Circle()
-                                .fill(swatch.swiftUIColor)
-                                .frame(width: 15, height: 15)
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(
-                                            editor.activeColor == swatch ? Color.white : Color.white.opacity(0.28),
-                                            lineWidth: editor.activeColor == swatch ? 2 : 1
-                                        )
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                // Stroke / Size (S / M / L)
-                HStack(spacing: 2) {
-                    ForEach(AnnotationStrokeSize.allCases) { size in
-                        Button(size.rawValue) {
-                            editor.activeStrokeSize = size
-                            updateSelectedItemStroke(size)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .bold))
-                        .frame(width: 22, height: 22)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5)
-                                .fill(editor.activeStrokeSize == size ? Color.white.opacity(0.22) : Color.clear)
-                        )
-                        .foregroundStyle(editor.activeStrokeSize == size ? .white : .white.opacity(0.65))
-                    }
-                }
-                .padding(2)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
-
-                if editor.activeTool == .rectangle {
-                    Button {
-                        editor.activeRectFilled.toggle()
-                    } label: {
-                        Text("Fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(editor.activeRectFilled ? Color.white.opacity(0.24) : Color.white.opacity(0.08)))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Aktifkan isian semi-transparan pada persegi")
-                } else if editor.activeTool == .text {
-                    Button {
-                        editor.activeTextPillBackground.toggle()
-                    } label: {
-                        Text("Pill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(editor.activeTextPillBackground ? Color.white.opacity(0.24) : Color.white.opacity(0.08)))
-                            .foregroundStyle(.white)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Latar kapsul kontras di belakang teks")
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            // Undo / Redo / Reset
+            // Pinned Undo / Redo / Reset
             HStack(spacing: 4) {
                 Button {
                     onUndo()
@@ -464,6 +469,7 @@ struct InteractiveAnnotationCanvas: View {
     @State private var dragCurrentNorm: CGPoint?
     @State private var activeHandleDrag: HandleDragState?
     @State private var cropDragState: CropDragState?
+    @FocusState private var isInlineTextFocused: Bool
 
     private enum SelectionHandle: Equatable {
         case move
@@ -476,6 +482,8 @@ struct InteractiveAnnotationCanvas: View {
         let handle: SelectionHandle
         let startNorm: CGPoint
         let originalItem: AnnotationItem
+        let preDragSnapshot: AnnotationSnapshot
+        var didCommitUndo: Bool = false
     }
 
     private enum CropHandle: CaseIterable {
@@ -588,26 +596,43 @@ struct InteractiveAnnotationCanvas: View {
         switch editor.activeTool {
         case .select:
             if activeHandleDrag == nil {
-                // Check handle hit on currently selected item first
+                // Check handle hit on currently selected item first — defer Undo snapshot until an actual drag mutation occurs
                 if let selID = editor.selectedItemID,
                    let selItem = document.items.first(where: { $0.id == selID }),
                    let handle = hitTestHandle(at: value.startLocation, item: selItem, imageRect: imageRect) {
-                    document.commitSnapshot()
-                    activeHandleDrag = HandleDragState(itemID: selID, handle: handle, startNorm: startNorm, originalItem: selItem)
+                    activeHandleDrag = HandleDragState(
+                        itemID: selID,
+                        handle: handle,
+                        startNorm: startNorm,
+                        originalItem: selItem,
+                        preDragSnapshot: document.currentSnapshot()
+                    )
                 } else if let hitID = document.hitTest(normalizedPoint: startNorm, imageLogicalSize: renderedOutput.logicalSize),
                           let hitItem = document.items.first(where: { $0.id == hitID }) {
                     editor.selectedItemID = hitID
-                    document.commitSnapshot()
-                    activeHandleDrag = HandleDragState(itemID: hitID, handle: .move, startNorm: startNorm, originalItem: hitItem)
+                    activeHandleDrag = HandleDragState(
+                        itemID: hitID,
+                        handle: .move,
+                        startNorm: startNorm,
+                        originalItem: hitItem,
+                        preDragSnapshot: document.currentSnapshot()
+                    )
                 } else {
                     editor.selectedItemID = nil
                 }
             }
 
-            if let drag = activeHandleDrag {
+            if var drag = activeHandleDrag {
                 let delta = CGSize(width: currNorm.x - drag.startNorm.x, height: currNorm.y - drag.startNorm.y)
                 let updated = applyHandleDrag(drag: drag, currentNorm: currNorm, delta: delta)
-                document.updateItem(updated, recordUndo: false)
+                if updated != drag.originalItem {
+                    if !drag.didCommitUndo {
+                        document.commitSnapshot(drag.preDragSnapshot)
+                        drag.didCommitUndo = true
+                        activeHandleDrag = drag
+                    }
+                    document.updateItem(updated, recordUndo: false)
+                }
             }
 
         case .arrow, .rectangle, .blur:
@@ -823,8 +848,14 @@ struct InteractiveAnnotationCanvas: View {
             TextField("Ketik label…", text: $editor.draftText)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 170)
+                .focused($isInlineTextFocused)
                 .onSubmit {
                     commitTextInput()
+                }
+                .onAppear {
+                    DispatchQueue.main.async {
+                        isInlineTextFocused = true
+                    }
                 }
             Button("OK") {
                 commitTextInput()

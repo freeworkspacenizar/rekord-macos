@@ -109,10 +109,11 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
                 return event
             }
             let isTextFieldFocused = win.firstResponder is NSTextView
+            let isTextActive = isTextFieldFocused || vm.editor.isEditingText
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
             // Cmd+Z / Cmd+Shift+Z for Undo / Redo (when not typing inside a text field)
-            if !isTextFieldFocused,
+            if !isTextActive,
                event.charactersIgnoringModifiers?.lowercased() == "z" {
                 if flags == [.command] {
                     vm.undo()
@@ -142,14 +143,14 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
             }
 
             // Delete / Backspace removes currently selected annotation (when not typing)
-            if !isTextFieldFocused && (event.keyCode == 51 || event.keyCode == 117) {
+            if !isTextActive && (event.keyCode == 51 || event.keyCode == 117) {
                 if vm.deleteSelectedItem() {
                     return nil
                 }
             }
 
             // Single-letter tool shortcuts (no modifiers, not typing)
-            if !isTextFieldFocused && flags.isEmpty, let key = event.charactersIgnoringModifiers?.lowercased() {
+            if !isTextActive && flags.isEmpty, let key = event.charactersIgnoringModifiers?.lowercased() {
                 switch key {
                 case "v": vm.selectToolFromShortcut(.select); return nil
                 case "c": vm.selectToolFromShortcut(.crop); return nil
