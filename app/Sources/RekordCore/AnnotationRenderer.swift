@@ -54,7 +54,6 @@ public enum AnnotationRenderer {
         document: AnnotationDocument,
         baseHasAlpha: Bool = false
     ) -> AnnotationRenderOutput {
-        let safeScale = max(1.0, displayScaleFactor)
         let safeLogical = CGSize(
             width: max(1, logicalSize.width),
             height: max(1, logicalSize.height)
