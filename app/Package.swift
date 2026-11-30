@@ -13,7 +13,11 @@ let package = Package(
     targets: [
         .target(
             name: "RekordCore",
-            path: "Sources/RekordCore"
+            path: "Sources/RekordCore",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO")
+            ]
         ),
         .executableTarget(
             name: "Rekord",
@@ -28,7 +32,9 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("UserNotifications")
+                .linkedFramework("UserNotifications"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("AudioToolbox")
             ]
         ),
         .executableTarget(

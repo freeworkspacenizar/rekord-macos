@@ -1,5 +1,7 @@
 import Foundation
+import CoreGraphics
 import CoreMedia
+import ImageIO
 import RekordCore
 
 private struct TestFailure: Error, CustomStringConvertible {
@@ -347,6 +349,224 @@ struct RekordTestRunner {
                 try expect(reloaded.defaultPDFPageSize == .a4, "reload pdf page size")
                 try expect(reloaded.windowCaptureIncludeShadow == false, "reload window shadow")
                 try expect(reloaded.playScreenshotSound == false, "reload shutter sound")
+            }),
+            ("ScreenshotExportEngine exports PNG and flattens alpha cleanly to JPG with odd dimensions", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                let w = 321, h = 203
+                guard let ctx = CGContext(
+                    data: nil, width: w, height: h,
+                    bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else {
+                    throw TestFailure(description: "failed to create test CGContext")
+                }
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setFillColor(red: 0.15, green: 0.45, blue: 0.85, alpha: 1.0)
+                ctx.fill(CGRect(x: 40, y: 30, width: 240, height: 140))
+                guard let testImage = ctx.makeImage() else {
+                    throw TestFailure(description: "failed to make test CGImage")
+                }
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordShotTests-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let engine = ScreenshotExportEngine()
+
+                // PNG lossless preserving exact odd dimensions
+                let pngURL = tempDir.appendingPathComponent("shot.png")
+                let pngOpts = ScreenshotExportOptions(
+                    format: .png, scaleMode: .native2x, logicalWidth: 160, nativePixelWidth: w
+                )
+                let pngRes = try await engine.export(
+                    image: testImage, logicalSize: CGSize(width: 160.5, height: 101.5),
+                    displayScaleFactor: 2.0, outputURL: pngURL, options: pngOpts
+                )
+                let pngData = try Data(contentsOf: pngRes.url)
+                try expect(pngData.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47]), "invalid PNG signature")
+                try expect(Int(pngRes.outputPixelSize.width) == w && Int(pngRes.outputPixelSize.height) == h, "PNG odd dims \(pngRes.outputPixelSize)")
+
+                // JPG flattening transparent border to white + preserving odd dimensions
+                let jpgURL = tempDir.appendingPathComponent("shot.jpg")
+                let jpgOpts = ScreenshotExportOptions(
+                    format: .jpg, scaleMode: .native2x, logicalWidth: 160, nativePixelWidth: w, quality: 88
+                )
+                let jpgRes = try await engine.export(
+                    image: testImage, logicalSize: CGSize(width: 160.5, height: 101.5),
+                    displayScaleFactor: 2.0, outputURL: jpgURL, options: jpgOpts
+                )
+                let jpgData = try Data(contentsOf: jpgRes.url)
+                try expect(jpgData.prefix(2) == Data([0xFF, 0xD8]), "invalid JPEG signature")
+                guard let src = CGImageSourceCreateWithURL(jpgRes.url as CFURL, nil),
+                      let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                    throw TestFailure(description: "failed to decode exported JPG")
+                }
+                try expect(decoded.width == w && decoded.height == h, "JPG odd dims \(decoded.width)x\(decoded.height)")
+
+                // Sample corner pixel (0,0) — must be flattened near-white, not black
+                var pixel = [UInt8](repeating: 0, count: 4)
+                guard let sampleCtx = CGContext(
+                    data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "sample ctx") }
+                sampleCtx.draw(decoded, in: CGRect(x: 0, y: -(h - 1), width: w, height: h))
+                try expect(pixel[0] > 240 && pixel[1] > 240 && pixel[2] > 240, "expected white corner, got RGB(\(pixel[0]),\(pixel[1]),\(pixel[2]))")
+            }),
+            ("ScreenshotExportEngine exports AVIF across quality boundaries (1, 82, 100 clamped to 99)", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                guard let ctx = CGContext(
+                    data: nil, width: 160, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "ctx") }
+                ctx.setFillColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 0.9)
+                ctx.fill(CGRect(x: 10, y: 10, width: 140, height: 80))
+                let img = ctx.makeImage()!
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordAvifTests-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let engine = ScreenshotExportEngine()
+                for q in [1, 82, 100] {
+                    let outURL = tempDir.appendingPathComponent("shot_q\(q).avif")
+                    let opts = ScreenshotExportOptions(
+                        format: .avif, scaleMode: .native2x, logicalWidth: 80, nativePixelWidth: 160, quality: q
+                    )
+                    let res = try await engine.export(
+                        image: img, logicalSize: CGSize(width: 80, height: 50),
+                        displayScaleFactor: 2.0, outputURL: outURL, options: opts
+                    )
+                    let data = try Data(contentsOf: res.url)
+                    try expect(data.count > 100, "AVIF q=\(q) too small: \(data.count)")
+                    try expect(String(data: data.subdata(in: 4..<8), encoding: .ascii) == "ftyp", "AVIF q=\(q) missing ftyp box")
+                    guard let src = CGImageSourceCreateWithURL(res.url as CFURL, nil),
+                          let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                        throw TestFailure(description: "AVIF q=\(q) failed decode")
+                    }
+                    try expect(decoded.width == 160 && decoded.height == 100, "AVIF q=\(q) dims")
+                }
+            }),
+            ("ScreenshotExportEngine exports WebP lossy/lossless and guards >16383 px height", {
+                let workspaceRoot = URL(fileURLWithPath: #filePath)
+                    .deletingLastPathComponent().deletingLastPathComponent()
+                    .deletingLastPathComponent().deletingLastPathComponent()
+                let ffmpegURL = workspaceRoot.appendingPathComponent("vendor/ffmpeg/ffmpeg")
+                let engine = ScreenshotExportEngine(ffmpegBinaryURL: ffmpegURL)
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordWebPTests-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                guard let ctx = CGContext(
+                    data: nil, width: 200, height: 120, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "ctx") }
+                ctx.setFillColor(red: 0.2, green: 0.75, blue: 0.4, alpha: 0.85)
+                ctx.fill(CGRect(x: 16, y: 16, width: 168, height: 88))
+                let normalImg = ctx.makeImage()!
+
+                for lossless in [false, true] {
+                    let outURL = tempDir.appendingPathComponent("shot_\(lossless ? "lossless" : "lossy").webp")
+                    let opts = ScreenshotExportOptions(
+                        format: .webp, scaleMode: .native2x, logicalWidth: 100, nativePixelWidth: 200,
+                        quality: 82, losslessWebP: lossless
+                    )
+                    let res = try await engine.export(
+                        image: normalImg, logicalSize: CGSize(width: 100, height: 60),
+                        displayScaleFactor: 2.0, outputURL: outURL, options: opts
+                    )
+                    let data = try Data(contentsOf: res.url)
+                    try expect(String(data: data.prefix(4), encoding: .ascii) == "RIFF", "WebP RIFF header")
+                    try expect(String(data: data.subdata(in: 8..<12), encoding: .ascii) == "WEBP", "WebP tag")
+                    try expect(res.warningMessage == nil, "unexpected warning for normal WebP")
+                }
+
+                // Tall image > 16383 px must auto-downscale and emit warning
+                guard let tallCtx = CGContext(
+                    data: nil, width: 200, height: 17000, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "tall ctx") }
+                tallCtx.setFillColor(red: 0.3, green: 0.3, blue: 0.7, alpha: 1.0)
+                tallCtx.fill(CGRect(x: 0, y: 0, width: 200, height: 17000))
+                let tallImg = tallCtx.makeImage()!
+
+                let tallURL = tempDir.appendingPathComponent("tall.webp")
+                let tallOpts = ScreenshotExportOptions(
+                    format: .webp, scaleMode: .native2x, logicalWidth: 100, nativePixelWidth: 200, quality: 75
+                )
+                let tallRes = try await engine.export(
+                    image: tallImg, logicalSize: CGSize(width: 100, height: 8500),
+                    displayScaleFactor: 2.0, outputURL: tallURL, options: tallOpts
+                )
+                let tallData = try Data(contentsOf: tallRes.url)
+                try expect(String(data: tallData.prefix(4), encoding: .ascii) == "RIFF", "tall WebP RIFF")
+                try expect(Int(tallRes.outputPixelSize.height) == ScreenshotExportEngine.webpMaxDimension, "expected height 16383, got \(tallRes.outputPixelSize.height)")
+                try expect(tallRes.warningMessage != nil && !tallRes.warningMessage!.isEmpty, "expected WebP downscale warning")
+            }),
+            ("ScreenshotExportEngine exports PDF in Auto (1-page) and A4/Letter (multi-page slicing)", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                guard let ctx = CGContext(
+                    data: nil, width: 800, height: 4000, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { throw TestFailure(description: "pdf ctx") }
+                ctx.setFillColor(red: 0.1, green: 0.2, blue: 0.35, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 4000))
+                let tallImg = ctx.makeImage()!
+
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordPDFTests-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let engine = ScreenshotExportEngine()
+
+                // Auto Fit: 1 page exact logical size
+                let autoURL = tempDir.appendingPathComponent("auto.pdf")
+                let autoOpts = ScreenshotExportOptions(
+                    format: .pdf, scaleMode: .logical1x, logicalWidth: 800, nativePixelWidth: 800, pdfPageSize: .autoFit
+                )
+                _ = try await engine.export(
+                    image: tallImg, logicalSize: CGSize(width: 800, height: 4000),
+                    displayScaleFactor: 1.0, outputURL: autoURL, options: autoOpts
+                )
+                guard let autoDoc = CGPDFDocument(autoURL as CFURL), let page1 = autoDoc.page(at: 1) else {
+                    throw TestFailure(description: "failed to open auto.pdf")
+                }
+                let autoBox = page1.getBoxRect(.mediaBox)
+                try expect(autoDoc.numberOfPages == 1, "auto PDF pages=\(autoDoc.numberOfPages)")
+                try expect(abs(autoBox.width - 800) < 1 && abs(autoBox.height - 4000) < 1, "auto mediaBox \(autoBox)")
+
+                // A4: multi-page slicing
+                let a4URL = tempDir.appendingPathComponent("a4.pdf")
+                let a4Opts = ScreenshotExportOptions(
+                    format: .pdf, scaleMode: .logical1x, logicalWidth: 800, nativePixelWidth: 800, pdfPageSize: .a4
+                )
+                _ = try await engine.export(
+                    image: tallImg, logicalSize: CGSize(width: 800, height: 4000),
+                    displayScaleFactor: 1.0, outputURL: a4URL, options: a4Opts
+                )
+                guard let a4Doc = CGPDFDocument(a4URL as CFURL), let a4Page1 = a4Doc.page(at: 1) else {
+                    throw TestFailure(description: "failed to open a4.pdf")
+                }
+                let a4Box = a4Page1.getBoxRect(.mediaBox)
+                try expect(a4Doc.numberOfPages >= 4, "expected >=4 A4 pages, got \(a4Doc.numberOfPages)")
+                try expect(abs(a4Box.width - 595.28) < 1 && abs(a4Box.height - 841.89) < 1, "A4 mediaBox \(a4Box)")
+
+                // Letter: multi-page slicing
+                let letterURL = tempDir.appendingPathComponent("letter.pdf")
+                let letterOpts = ScreenshotExportOptions(
+                    format: .pdf, scaleMode: .logical1x, logicalWidth: 800, nativePixelWidth: 800, pdfPageSize: .letter
+                )
+                _ = try await engine.export(
+                    image: tallImg, logicalSize: CGSize(width: 800, height: 4000),
+                    displayScaleFactor: 1.0, outputURL: letterURL, options: letterOpts
+                )
+                guard let letterDoc = CGPDFDocument(letterURL as CFURL), let letterPage1 = letterDoc.page(at: 1) else {
+                    throw TestFailure(description: "failed to open letter.pdf")
+                }
+                let letterBox = letterPage1.getBoxRect(.mediaBox)
+                try expect(letterDoc.numberOfPages >= 4, "expected >=4 Letter pages, got \(letterDoc.numberOfPages)")
+                try expect(abs(letterBox.width - 612) < 1 && abs(letterBox.height - 792) < 1, "Letter mediaBox \(letterBox)")
             })
         ]
 
