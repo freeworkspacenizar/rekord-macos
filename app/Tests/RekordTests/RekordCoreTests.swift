@@ -870,6 +870,131 @@ struct RekordTestRunner {
                 } else {
                     throw TestFailure(description: "expected arrow item")
                 }
+            }),
+            ("ImageStitcher stitches scrolled frames, deduplicates sticky header/footer, ignores duplicates/upward scroll, and enforces height cap", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                let vw = 300, vh = 400
+                let headerH = 60, footerH = 40
+
+                // Renders a synthetic scrollable page with unique non-repeating horizontal bands
+                // behind a fixed dark-blue sticky header (60px) and fixed dark-green sticky footer (40px).
+                func renderViewport(scrollY: Int) -> CGImage {
+                    let ctx = CGContext(
+                        data: nil, width: vw, height: vh, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    )!
+                    // Light gray background
+                    ctx.setFillColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: 0, width: vw, height: vh))
+
+                    // Draw unique horizontal content rows keyed by absolute pageY (top-down)
+                    for screenY in 0..<vh {
+                        let pageY = scrollY + screenY
+                        let band = pageY / 18
+                        let cgY = vh - 1 - screenY
+                        // Distinct deterministic RGB & bar width per band so vertical alignment is unambiguous
+                        let r = CGFloat(((band * 53 + 29) % 180) + 40) / 255.0
+                        let g = CGFloat(((band * 97 + 61) % 180) + 40) / 255.0
+                        let b = CGFloat(((band * 131 + 17) % 180) + 40) / 255.0
+                        let barW = 60 + ((band * 37) % 200)
+                        ctx.setFillColor(red: r, green: g, blue: b, alpha: 1.0)
+                        ctx.fill(CGRect(x: 20, y: cgY, width: barW, height: 1))
+                        if pageY % 18 == 0 {
+                            ctx.setFillColor(red: 0.2, green: 0.2, blue: 0.22, alpha: 1.0)
+                            ctx.fill(CGRect(x: 10, y: cgY, width: vw - 20, height: 2))
+                        }
+                    }
+
+                    // Sticky Header at top (screenY 0..<60 -> CG y (vh-60)..<vh): distinct navy (15, 25, 90)
+                    ctx.setFillColor(red: 15.0 / 255.0, green: 25.0 / 255.0, blue: 90.0 / 255.0, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: vh - headerH, width: vw, height: headerH))
+
+                    // Sticky Footer at bottom (screenY (vh-40)..<vh -> CG y 0..<40): distinct dark green (15, 95, 35)
+                    ctx.setFillColor(red: 15.0 / 255.0, green: 95.0 / 255.0, blue: 35.0 / 255.0, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: 0, width: vw, height: footerH))
+
+                    return ctx.makeImage()!
+                }
+
+                func sampleRGBA(_ img: CGImage, x: Int, yFromTop: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+                    var px = [UInt8](repeating: 0, count: 4)
+                    let sCtx = CGContext(
+                        data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    )!
+                    let cgY = img.height - 1 - yFromTop
+                    sCtx.draw(img, in: CGRect(x: -x, y: -cgY, width: img.width, height: img.height))
+                    return (px[0], px[1], px[2], px[3])
+                }
+
+                // 1. Verify default cap constant == 25_000
+                try expect(ImageStitcher.maxStitchedHeight == 25_000, "maxStitchedHeight")
+
+                // 2. Stitch 5 scrolled frames (dy = 90 each -> expected height = 400 + 4*90 = 760)
+                let stitcher = ImageStitcher()
+                for step in 0..<5 {
+                    let frame = renderViewport(scrollY: step * 90)
+                    stitcher.appendFrame(frame)
+                }
+
+                // Identical frame & upward scroll must be ignored
+                let countBeforeNoise = stitcher.progress.acceptedFrameCount
+                let heightBeforeNoise = stitcher.progress.pixelHeight
+                stitcher.appendFrame(renderViewport(scrollY: 360)) // duplicate
+                stitcher.appendFrame(renderViewport(scrollY: 270)) // upward scroll
+                try expect(stitcher.progress.acceptedFrameCount == countBeforeNoise, "duplicate/upward frame accepted")
+                try expect(stitcher.progress.pixelHeight == heightBeforeNoise, "height mutated by noise")
+
+                guard let stitched = stitcher.finalize() else {
+                    throw TestFailure(description: "finalize returned nil")
+                }
+                try expect(stitched.width == vw, "stitched width \(stitched.width)")
+                try expect(abs(stitched.height - 760) <= 4, "expected height ~760, got \(stitched.height)")
+
+                // Header must exist at top (y=20), NOT repeated in middle (y=400), and footer at bottom (y=height-20)
+                let topPx = sampleRGBA(stitched, x: 150, yFromTop: 20)
+                try expect(topPx.0 < 30 && topPx.2 > 75, "expected navy header at top, got \(topPx)")
+                let midPx = sampleRGBA(stitched, x: 5, yFromTop: 400)
+                try expect(midPx.0 > 200 && midPx.1 > 200 && midPx.2 > 200, "expected scrolling page bg (no repeated navy header) at y=400, got \(midPx)")
+                let botPx = sampleRGBA(stitched, x: 150, yFromTop: stitched.height - 20)
+                try expect(botPx.1 > 80 && botPx.0 < 30, "expected green footer at bottom, got \(botPx)")
+
+                // 3. Cap enforcement & freeze (maxHeight = 1000)
+                let capped = ImageStitcher(maxHeight: 1000)
+                for step in 0..<12 {
+                    capped.appendFrame(renderViewport(scrollY: step * 90))
+                }
+                try expect(capped.progress.isLimitReached == true, "expected limitReached == true")
+                try expect(capped.progress.pixelHeight <= 1000, "capped height \(capped.progress.pixelHeight)")
+                let cappedHeightBefore = capped.progress.pixelHeight
+                capped.appendFrame(renderViewport(scrollY: 12 * 90))
+                try expect(capped.progress.pixelHeight == cappedHeightBefore, "frozen height changed after cap")
+                guard let cappedImg = capped.finalize() else {
+                    throw TestFailure(description: "capped finalize nil")
+                }
+                try expect(cappedImg.height == 1000, "expected exact 1000px capped height, got \(cappedImg.height)")
+
+                // 4. End-to-end export of tall stitched image to multi-page A4 PDF
+                let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("RekordStitchPDF-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+
+                let pdfURL = tempDir.appendingPathComponent("stitched_a4.pdf")
+                _ = try await ScreenshotExportEngine().export(
+                    image: cappedImg,
+                    logicalSize: CGSize(width: cappedImg.width, height: cappedImg.height),
+                    displayScaleFactor: 1.0,
+                    outputURL: pdfURL,
+                    options: ScreenshotExportOptions(
+                        format: .pdf, scaleMode: .logical1x,
+                        logicalWidth: cappedImg.width, nativePixelWidth: cappedImg.width,
+                        pdfPageSize: .a4
+                    )
+                )
+                guard let pdfDoc = CGPDFDocument(pdfURL as CFURL) else {
+                    throw TestFailure(description: "failed to open stitched_a4.pdf")
+                }
+                try expect(pdfDoc.numberOfPages >= 2, "expected >= 2 A4 pages for tall stitched image, got \(pdfDoc.numberOfPages)")
             })
         ]
 
