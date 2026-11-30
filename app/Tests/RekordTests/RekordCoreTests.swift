@@ -609,6 +609,65 @@ struct RekordTestRunner {
                     options: ScreenshotExportOptions(format: .jpg, scaleMode: .logical1x, logicalWidth: 60, nativePixelWidth: 120, quality: 85)
                 )
                 try expect(res.fileSize > 100, "expected valid JPG from extendedSRGB source")
+            }),
+            ("AnnotationDocument supports Undo/Redo branching, crop clamping, resetAll, and hit-testing", {
+                var doc = AnnotationDocument()
+                try expect(!doc.canUndo && !doc.canRedo && !doc.hasAnnotations, "fresh doc state")
+                doc.undo() // safe no-op
+                doc.redo() // safe no-op
+
+                // A: add Arrow
+                let arrow = AnnotationItem(
+                    kind: .arrow(start: CGPoint(x: 0.1, y: 0.2), end: CGPoint(x: 0.5, y: 0.2)),
+                    color: .red,
+                    strokeSize: .medium
+                )
+                doc.addItem(arrow)
+                try expect(doc.items.count == 1 && doc.canUndo && !doc.canRedo, "after arrow")
+
+                // B: add Numbered Step
+                let step1 = doc.addNumberedStep(at: CGPoint(x: 0.8, y: 0.8), color: .blue, strokeSize: .medium)
+                try expect(doc.items.count == 2 && doc.nextStepNumber == 2, "after step 1")
+                if case .numberedStep(_, let num) = step1.kind {
+                    try expect(num == 1, "step number should be 1")
+                } else {
+                    throw TestFailure(description: "expected numberedStep")
+                }
+
+                // Undo B -> restores nextStepNumber == 1 and enables redo
+                doc.undo()
+                try expect(doc.items.count == 1 && doc.nextStepNumber == 1 && doc.canRedo, "after undo B")
+
+                // C: add Rectangle -> discards stale redo branch B
+                let rectItem = AnnotationItem(
+                    kind: .rectangle(rect: CGRect(x: 0.2, y: 0.4, width: 0.3, height: 0.3), cornerRadius: 8, filled: false),
+                    color: .green,
+                    strokeSize: .medium
+                )
+                doc.addItem(rectItem)
+                try expect(doc.items.count == 2 && !doc.canRedo, "branching clears redo")
+
+                // Hit-testing: arrow shaft, rect border, empty space
+                let hitArrow = doc.hitTest(normalizedPoint: CGPoint(x: 0.3, y: 0.2), imageLogicalSize: CGSize(width: 800, height: 600))
+                try expect(hitArrow == arrow.id, "expected arrow hit, got \(String(describing: hitArrow))")
+
+                let hitRect = doc.hitTest(normalizedPoint: CGPoint(x: 0.2, y: 0.55), imageLogicalSize: CGSize(width: 800, height: 600))
+                try expect(hitRect == rectItem.id, "expected rect border hit, got \(String(describing: hitRect))")
+
+                let hitMiss = doc.hitTest(normalizedPoint: CGPoint(x: 0.95, y: 0.05), imageLogicalSize: CGSize(width: 800, height: 600))
+                try expect(hitMiss == nil, "expected miss")
+
+                // Crop clamping: out-of-bounds & tiny rect clamps safely inside 0...1 with min 0.05
+                doc.setCropRect(CGRect(x: -0.2, y: 0.99, width: 0.01, height: 0.5))
+                guard let clamped = doc.cropRect else { throw TestFailure(description: "expected cropRect") }
+                try expect(clamped.minX >= 0 && clamped.minY >= 0 && clamped.maxX <= 1.0001 && clamped.maxY <= 1.0001, "crop inside 0..1: \(clamped)")
+                try expect(clamped.width >= 0.05 - 0.0001 && clamped.height >= 0.05 - 0.0001, "crop min size: \(clamped)")
+
+                // Reset all is undoable
+                doc.resetAll()
+                try expect(!doc.hasAnnotations && doc.items.isEmpty && doc.cropRect == nil && doc.nextStepNumber == 1, "after resetAll")
+                doc.undo()
+                try expect(doc.items.count == 2 && doc.cropRect != nil, "undo resetAll restores state")
             })
         ]
 
