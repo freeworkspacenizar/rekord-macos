@@ -7,6 +7,7 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
     let id = UUID()
     private var window: NSWindow?
     private var viewModel: ScreenshotPreviewViewModel?
+    private var keyMonitor: Any?
     private var onWindowClosed: ((UUID) -> Void)?
 
     var windowNumber: Int? {
@@ -55,11 +56,11 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: rootView)
 
         let win = NSWindow(contentViewController: hosting)
-        win.title = "Rekord — Screenshot Preview & Export"
+        win.title = "Rekord — Screenshot Studio & Export"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         win.titlebarAppearsTransparent = true
-        win.setContentSize(NSSize(width: 920, height: 640))
-        win.minSize = NSSize(width: 780, height: 540)
+        win.setContentSize(NSSize(width: 1040, height: 690))
+        win.minSize = NSSize(width: 840, height: 580)
         win.delegate = self
         win.isReleasedWhenClosed = false
         win.appearance = NSAppearance(named: .darkAqua)
@@ -76,10 +77,12 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.window = win
+        installKeyMonitor()
         return nextCascadePoint
     }
 
     func close() {
+        removeKeyMonitor()
         window?.delegate = nil
         window?.orderOut(nil)
         window = nil
@@ -90,12 +93,84 @@ final class ScreenshotPreviewWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        removeKeyMonitor()
         window?.delegate = nil
         window = nil
         viewModel = nil
         let callback = onWindowClosed
         onWindowClosed = nil
         callback?(id)
+    }
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let win = self.window, event.window === win, let vm = self.viewModel else {
+                return event
+            }
+            let isTextFieldFocused = win.firstResponder is NSTextView
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            // Cmd+Z / Cmd+Shift+Z for Undo / Redo (when not typing inside a text field)
+            if !isTextFieldFocused,
+               event.charactersIgnoringModifiers?.lowercased() == "z" {
+                if flags == [.command] {
+                    vm.undo()
+                    return nil
+                }
+                if flags == [.command, .shift] {
+                    vm.redo()
+                    return nil
+                }
+            }
+
+            // Escape cancels text editing, exits crop mode, or clears selection
+            if event.keyCode == 53 {
+                if vm.editor.isEditingText {
+                    vm.editor.cancelTextEditing()
+                    return nil
+                }
+                if vm.editor.activeTool == .crop {
+                    vm.editor.activeTool = .select
+                    return nil
+                }
+                if vm.editor.selectedItemID != nil || vm.editor.activeTool != .select {
+                    vm.editor.selectedItemID = nil
+                    vm.editor.activeTool = .select
+                    return nil
+                }
+            }
+
+            // Delete / Backspace removes currently selected annotation (when not typing)
+            if !isTextFieldFocused && (event.keyCode == 51 || event.keyCode == 117) {
+                if vm.deleteSelectedItem() {
+                    return nil
+                }
+            }
+
+            // Single-letter tool shortcuts (no modifiers, not typing)
+            if !isTextFieldFocused && flags.isEmpty, let key = event.charactersIgnoringModifiers?.lowercased() {
+                switch key {
+                case "v": vm.selectToolFromShortcut(.select); return nil
+                case "c": vm.selectToolFromShortcut(.crop); return nil
+                case "a": vm.selectToolFromShortcut(.arrow); return nil
+                case "r": vm.selectToolFromShortcut(.rectangle); return nil
+                case "t": vm.selectToolFromShortcut(.text); return nil
+                case "b": vm.selectToolFromShortcut(.blur); return nil
+                case "n": vm.selectToolFromShortcut(.numberedStep); return nil
+                default: break
+                }
+            }
+
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
     }
 }
 
@@ -114,9 +189,18 @@ enum PreviewZoomMode: Equatable {
 @MainActor
 final class ScreenshotPreviewViewModel: ObservableObject {
     let capture: ScreenshotCaptureResult
-    let previewNSImage: NSImage
+    let baseNSImage: NSImage
     let settings: AppSettings
     let exportEngine: ScreenshotExportEngine
+    let editor = AnnotationEditorState()
+
+    @Published var annotationDocument = AnnotationDocument() {
+        didSet {
+            rerenderComposite()
+        }
+    }
+    @Published private(set) var renderedOutput: AnnotationRenderOutput
+    @Published private(set) var renderedNSImage: NSImage
 
     @Published var format: ScreenshotFormat {
         didSet {
@@ -154,12 +238,22 @@ final class ScreenshotPreviewViewModel: ObservableObject {
         onRequestClose: @escaping () -> Void
     ) {
         self.capture = capture
-        self.previewNSImage = NSImage(cgImage: capture.cgImage, size: capture.logicalSize)
+        self.baseNSImage = NSImage(cgImage: capture.cgImage, size: capture.logicalSize)
         self.settings = settings
         self.exportEngine = exportEngine
         self.onExportCompleted = onExportCompleted
         self.onCopyToClipboard = onCopyToClipboard
         self.onRequestClose = onRequestClose
+
+        let initialOutput = AnnotationRenderOutput(
+            cgImage: capture.cgImage,
+            logicalSize: capture.logicalSize,
+            pixelSize: capture.pixelSize,
+            hasAlphaTransparency: capture.hasAlphaTransparency,
+            imageFrameInCanvas: CGRect(x: 0, y: 0, width: 1, height: 1)
+        )
+        self.renderedOutput = initialOutput
+        self.renderedNSImage = NSImage(cgImage: initialOutput.cgImage, size: initialOutput.logicalSize)
 
         self.format = settings.defaultScreenshotFormat
         self.scaleMode = settings.defaultScreenshotScaleMode
@@ -170,6 +264,90 @@ final class ScreenshotPreviewViewModel: ObservableObject {
         self.pdfPageSize = settings.defaultPDFPageSize
     }
 
+    // MARK: - Annotation Actions
+
+    private func rerenderComposite() {
+        let output = AnnotationRenderer.render(
+            baseImage: capture.cgImage,
+            logicalSize: capture.logicalSize,
+            displayScaleFactor: capture.displayScaleFactor,
+            document: annotationDocument,
+            baseHasAlpha: capture.hasAlphaTransparency
+        )
+        self.renderedOutput = output
+        self.renderedNSImage = NSImage(cgImage: output.cgImage, size: output.logicalSize)
+
+        // Clear selection if selected item was undone or deleted
+        if let selID = editor.selectedItemID, !annotationDocument.items.contains(where: { $0.id == selID }) {
+            editor.selectedItemID = nil
+        }
+    }
+
+    func enterCropMode() {
+        editor.draftCropRect = annotationDocument.cropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    func applyDraftCrop() {
+        annotationDocument.setCropRect(editor.draftCropRect)
+        editor.activeTool = .select
+    }
+
+    func resetCrop() {
+        editor.draftCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        annotationDocument.setCropRect(nil)
+        editor.activeTool = .select
+    }
+
+    func undo() {
+        editor.cancelTextEditing()
+        annotationDocument.undo()
+        if editor.activeTool == .crop {
+            editor.draftCropRect = annotationDocument.cropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+    }
+
+    func redo() {
+        editor.cancelTextEditing()
+        annotationDocument.redo()
+        if editor.activeTool == .crop {
+            editor.draftCropRect = annotationDocument.cropRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+    }
+
+    func resetAllAnnotations() {
+        editor.cancelTextEditing()
+        editor.selectedItemID = nil
+        editor.draftCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if editor.activeTool == .crop {
+            editor.activeTool = .select
+        }
+        annotationDocument.resetAll()
+    }
+
+    @discardableResult
+    func deleteSelectedItem() -> Bool {
+        guard let selID = editor.selectedItemID else { return false }
+        annotationDocument.deleteItem(id: selID)
+        editor.selectedItemID = nil
+        return true
+    }
+
+    func selectToolFromShortcut(_ tool: AnnotationTool) {
+        if editor.activeTool == .crop && tool != .crop {
+            applyDraftCrop()
+        }
+        editor.cancelTextEditing()
+        editor.activeTool = tool
+        if tool == .crop {
+            editor.selectedItemID = nil
+            enterCropMode()
+        } else if tool != .select {
+            editor.selectedItemID = nil
+        }
+    }
+
+    // MARK: - Export Options & Actions
+
     var currentExportOptions: ScreenshotExportOptions {
         let rawCustom = Int(customWidthText) ?? settings.defaultScreenshotCustomWidth
         let parsedCustom = min(ScreenshotExportOptions.maxCustomWidth, max(1, rawCustom))
@@ -178,8 +356,8 @@ final class ScreenshotPreviewViewModel: ObservableObject {
             format: format,
             scaleMode: scaleMode,
             customWidth: parsedCustom,
-            logicalWidth: max(1, Int(round(capture.logicalSize.width))),
-            nativePixelWidth: max(1, Int(round(capture.pixelSize.width))),
+            logicalWidth: max(1, Int(round(renderedOutput.logicalSize.width))),
+            nativePixelWidth: max(1, Int(round(renderedOutput.pixelSize.width))),
             quality: clampedQuality,
             losslessWebP: losslessWebP,
             pdfPageSize: pdfPageSize,
@@ -189,8 +367,8 @@ final class ScreenshotPreviewViewModel: ObservableObject {
 
     var resolvedOutputDimensionsText: String {
         let dims = currentExportOptions.resolvedTargetSize(
-            sourcePixelWidth: capture.cgImage.width,
-            sourcePixelHeight: capture.cgImage.height
+            sourcePixelWidth: renderedOutput.cgImage.width,
+            sourcePixelHeight: renderedOutput.cgImage.height
         )
         return "\(dims.width) × \(dims.height) px"
     }
@@ -198,8 +376,8 @@ final class ScreenshotPreviewViewModel: ObservableObject {
     var exceedsWebPLimit: Bool {
         guard format == .webp else { return false }
         let dims = currentExportOptions.resolvedTargetSize(
-            sourcePixelWidth: capture.cgImage.width,
-            sourcePixelHeight: capture.cgImage.height
+            sourcePixelWidth: renderedOutput.cgImage.width,
+            sourcePixelHeight: renderedOutput.cgImage.height
         )
         return max(dims.width, dims.height) > ScreenshotExportEngine.webpMaxDimension
     }
@@ -224,6 +402,11 @@ final class ScreenshotPreviewViewModel: ObservableObject {
 
     func exportScreenshot(copyToClipboard: Bool) {
         guard !isExporting else { return }
+        if editor.activeTool == .crop {
+            applyDraftCrop()
+        }
+        editor.cancelTextEditing()
+
         errorMessage = nil
         statusBanner = nil
         warningBanner = nil
@@ -231,8 +414,8 @@ final class ScreenshotPreviewViewModel: ObservableObject {
 
         let options = currentExportOptions
         let selectedFormat = options.format
-        let image = capture.cgImage
-        let logicalSize = capture.logicalSize
+        let image = renderedOutput.cgImage
+        let logicalSize = renderedOutput.logicalSize
         let scaleFactor = capture.displayScaleFactor
 
         Task { @MainActor in
@@ -287,7 +470,7 @@ final class ScreenshotPreviewViewModel: ObservableObject {
 
     func copyExportedAgain() {
         let fmt = exportedFormat ?? format
-        let img = lastExportedClipboardImage ?? capture.cgImage
+        let img = lastExportedClipboardImage ?? renderedOutput.cgImage
         onCopyToClipboard(img, exportedURL, fmt)
         statusBanner = "\(fmt.rawValue) disalin ulang ke clipboard!"
     }
@@ -301,15 +484,32 @@ final class ScreenshotPreviewViewModel: ObservableObject {
     }
 }
 
-// MARK: - Studio Preview & Export View
+// MARK: - Studio Preview & Annotation Editor View
 
 private struct ScreenshotPreviewView: View {
     @ObservedObject var viewModel: ScreenshotPreviewViewModel
+    @ObservedObject var editor: AnnotationEditorState
+
+    init(viewModel: ScreenshotPreviewViewModel) {
+        self.viewModel = viewModel
+        self.editor = viewModel.editor
+    }
 
     var body: some View {
         HStack(spacing: 0) {
-            // LEFT: Interactive Preview Canvas + Zoom Bar
-            VStack(spacing: 12) {
+            // LEFT: Top Annotation Toolbar + Interactive Preview Canvas + Zoom Bar
+            VStack(spacing: 10) {
+                AnnotationToolbarView(
+                    editor: editor,
+                    document: $viewModel.annotationDocument,
+                    onEnterCrop: { viewModel.enterCropMode() },
+                    onApplyCrop: { viewModel.applyDraftCrop() },
+                    onResetCrop: { viewModel.resetCrop() },
+                    onUndo: { viewModel.undo() },
+                    onRedo: { viewModel.redo() },
+                    onResetAll: { viewModel.resetAllAnnotations() }
+                )
+
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color(white: 0.08))
@@ -322,9 +522,19 @@ private struct ScreenshotPreviewView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .padding(10)
 
-                    previewCanvasContent
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(10)
+                    InteractiveAnnotationCanvas(
+                        baseNSImage: viewModel.baseNSImage,
+                        baseLogicalSize: viewModel.capture.logicalSize,
+                        renderedNSImage: viewModel.renderedNSImage,
+                        renderedOutput: viewModel.renderedOutput,
+                        zoomMode: viewModel.zoomMode,
+                        editor: editor,
+                        document: $viewModel.annotationDocument,
+                        onApplyCrop: { viewModel.applyDraftCrop() },
+                        onResetCrop: { viewModel.resetCrop() }
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(10)
 
                     // Top-left metadata pill
                     HStack(spacing: 6) {
@@ -338,6 +548,7 @@ private struct ScreenshotPreviewView: View {
                     .padding(.vertical, 5)
                     .background(Capsule().fill(.ultraThinMaterial).overlay(Capsule().fill(Color.black.opacity(0.45))))
                     .padding(18)
+                    .allowsHitTesting(false)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -366,6 +577,12 @@ private struct ScreenshotPreviewView: View {
                     .background(Capsule().fill(viewModel.zoomMode == .custom(1.0) ? Color.white.opacity(0.20) : Color.white.opacity(0.08)))
 
                     Spacer()
+
+                    if !viewModel.annotationDocument.items.isEmpty {
+                        Text("\(viewModel.annotationDocument.items.count) anotasi")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
 
                     HStack(spacing: 6) {
                         Button {
@@ -400,132 +617,136 @@ private struct ScreenshotPreviewView: View {
                         .fill(Color.white.opacity(0.05))
                 )
             }
-            .padding(18)
+            .padding(16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider().overlay(Color.white.opacity(0.08))
 
-            // RIGHT: 5-Format Export Inspector
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("Export Screenshot")
-                        .font(.system(size: 15.5, weight: .bold))
-                    Spacer()
-                    if viewModel.capture.hasAlphaTransparency {
-                        Text("Alpha")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.55, green: 0.80, blue: 1.0))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.blue.opacity(0.20)))
-                    }
-                }
-
-                // Format Picker (PNG | JPG | WebP | AVIF | PDF)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Format Output")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    Picker("", selection: $viewModel.format) {
-                        ForEach(ScreenshotFormat.allCases) { fmt in
-                            Text(fmt.rawValue).tag(fmt)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-
-                // Resolution Scale (1x / 2x / Custom)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Resolusi Output")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(viewModel.resolvedOutputDimensionsText)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Picker("", selection: $viewModel.scaleMode) {
-                        ForEach(ExportScaleMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
-                    if viewModel.scaleMode == .custom {
+            // RIGHT: Scrollable 5-Format Export Inspector + Pinned Actions
+            VStack(alignment: .leading, spacing: 12) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
                         HStack {
-                            Text("Lebar (px):")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                            TextField("1440", text: $viewModel.customWidthText)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 90)
-                        }
-                        .padding(.top, 2)
-                    }
-                }
-
-                // Dynamic Format-Specific Controls
-                formatSpecificControls
-
-                if viewModel.exceedsWebPLimit {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .font(.system(size: 11))
-                        Text("WebP dibatasi maks. 16.383 px — gambar akan diskalakan otomatis. Gunakan PNG/PDF untuk resolusi penuh.")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.orange)
-                    }
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
-                }
-
-                Spacer()
-
-                // Progress / Feedback Banners
-                if viewModel.isExporting {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Mengekspor \(viewModel.format.rawValue)…")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                } else if let err = viewModel.errorMessage {
-                    Text(err)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .lineLimit(3)
-                } else if let banner = viewModel.statusBanner {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(banner)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.green)
-                        if let warn = viewModel.warningBanner {
-                            Text(warn)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.orange)
-                        }
-                        if viewModel.exportedURL != nil {
-                            HStack(spacing: 8) {
-                                Button("Reveal in Finder") {
-                                    viewModel.revealExportedInFinder()
-                                }
-                                .controlSize(.small)
-                                Button("Copy Lagi") {
-                                    viewModel.copyExportedAgain()
-                                }
-                                .controlSize(.small)
+                            Text("Export Screenshot")
+                                .font(.system(size: 15.5, weight: .bold))
+                            Spacer()
+                            if viewModel.renderedOutput.hasAlphaTransparency {
+                                Text("Alpha")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Color(red: 0.55, green: 0.80, blue: 1.0))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.blue.opacity(0.20)))
                             }
                         }
+
+                        // Format Picker (PNG | JPG | WebP | AVIF | PDF)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Format Output")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Picker("", selection: $viewModel.format) {
+                                ForEach(ScreenshotFormat.allCases) { fmt in
+                                    Text(fmt.rawValue).tag(fmt)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+
+                        // Resolution Scale (1x / 2x / Custom)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Resolusi Output")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(viewModel.resolvedOutputDimensionsText)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Picker("", selection: $viewModel.scaleMode) {
+                                ForEach(ExportScaleMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+
+                            if viewModel.scaleMode == .custom {
+                                HStack {
+                                    Text("Lebar (px):")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                    TextField("1440", text: $viewModel.customWidthText)
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 90)
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+
+                        // Dynamic Format-Specific Controls
+                        formatSpecificControls
+
+                        if viewModel.exceedsWebPLimit {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .font(.system(size: 11))
+                                Text("WebP dibatasi maks. 16.383 px — gambar akan diskalakan otomatis. Gunakan PNG/PDF untuk resolusi penuh.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.orange)
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                        }
+
+                        // Progress / Feedback Banners
+                        if viewModel.isExporting {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Mengekspor \(viewModel.format.rawValue)…")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                        } else if let err = viewModel.errorMessage {
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.red)
+                                .lineLimit(3)
+                        } else if let banner = viewModel.statusBanner {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(banner)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.green)
+                                if let warn = viewModel.warningBanner {
+                                    Text(warn)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.orange)
+                                }
+                                if viewModel.exportedURL != nil {
+                                    HStack(spacing: 8) {
+                                        Button("Reveal in Finder") {
+                                            viewModel.revealExportedInFinder()
+                                        }
+                                        .controlSize(.small)
+                                        Button("Copy Lagi") {
+                                            viewModel.copyExportedAgain()
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.green.opacity(0.12)))
+                        }
                     }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.green.opacity(0.12)))
                 }
 
-                // Primary & Secondary Actions
+                Divider().overlay(Color.white.opacity(0.08))
+
+                // Pinned Primary & Secondary Actions
                 VStack(spacing: 8) {
                     Button {
                         viewModel.exportScreenshot(copyToClipboard: false)
@@ -577,28 +798,6 @@ private struct ScreenshotPreviewView: View {
         }
         .background(Color(white: 0.09))
         .environment(\.colorScheme, .dark)
-    }
-
-    @ViewBuilder
-    private var previewCanvasContent: some View {
-        switch viewModel.zoomMode {
-        case .fit:
-            Image(nsImage: viewModel.previewNSImage)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(16)
-        case .custom(let zoom):
-            ScrollView([.horizontal, .vertical]) {
-                Image(nsImage: viewModel.previewNSImage)
-                    .resizable()
-                    .frame(
-                        width: max(1, viewModel.capture.logicalSize.width * zoom),
-                        height: max(1, viewModel.capture.logicalSize.height * zoom)
-                    )
-                    .padding(20)
-            }
-        }
     }
 
     @ViewBuilder
@@ -678,7 +877,7 @@ private struct ScreenshotPreviewView: View {
                     Text("Encoder native Apple AVIF mendukung 1–99% (near-lossless) dengan transparansi.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                } else if viewModel.format == .jpg && viewModel.capture.hasAlphaTransparency {
+                } else if viewModel.format == .jpg && viewModel.renderedOutput.hasAlphaTransparency {
                     Text("Area transparan akan diratakan ke latar putih pada output JPG.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
