@@ -7,6 +7,7 @@ enum OverlayMode: Equatable {
     case countdown
     case recording
     case paused
+    case scrollingCapture
 }
 
 enum OverlayCaptureMode: String, CaseIterable, Identifiable, Equatable, Sendable {
@@ -44,6 +45,9 @@ final class OverlayToolbarState: ObservableObject {
     @Published var showSnapPopover: Bool = false
     @Published var selectedWindowID: CGWindowID? = nil
     @Published var isFullScreenSelection: Bool = false
+    @Published var scrollPixelSize: CGSize = .zero
+    @Published var scrollFrameCount: Int = 0
+    @Published var scrollLimitReached: Bool = false
 }
 
 /// Manages the transparent full-screen selection overlay window + floating frosted-glass control pill.
@@ -67,6 +71,7 @@ final class SelectionOverlayController {
     var onStartRecording: (() -> Void)?
     var onCaptureScreenshot: (() -> Void)?
     var onStartScrollCapture: (() -> Void)?
+    var onFinishScrollCapture: (() -> Void)?
     var onStopRecording: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onCancel: (() -> Void)?
@@ -122,6 +127,9 @@ final class SelectionOverlayController {
         toolbarState.showSnapPopover = false
         toolbarState.selectedWindowID = nil
         toolbarState.isFullScreenSelection = false
+        toolbarState.scrollPixelSize = .zero
+        toolbarState.scrollFrameCount = 0
+        toolbarState.scrollLimitReached = false
 
         buildWindowsIfNeeded(on: screen)
         updateCanvasAndToolbar()
@@ -164,8 +172,8 @@ final class SelectionOverlayController {
         case .countdown:
             overlayPanel?.ignoresMouseEvents = true
             toolbarPanel?.orderOut(nil)
-        case .recording, .paused:
-            // Make full-screen border window 100% click-through so user interacts freely with apps inside!
+        case .recording, .paused, .scrollingCapture:
+            // Make full-screen border window 100% click-through so user interacts/scrolls freely with apps inside!
             overlayPanel?.ignoresMouseEvents = true
             toolbarPanel?.orderFrontRegardless()
         }
@@ -178,6 +186,19 @@ final class SelectionOverlayController {
 
     func updateElapsed(_ seconds: TimeInterval) {
         toolbarState.elapsedSeconds = seconds
+    }
+
+    func updateScrollProgress(_ progress: StitchProgress) {
+        toolbarState.scrollPixelSize = CGSize(width: progress.pixelWidth, height: progress.pixelHeight)
+        toolbarState.scrollFrameCount = progress.acceptedFrameCount
+        let wasLimit = toolbarState.scrollLimitReached
+        toolbarState.scrollLimitReached = progress.isLimitReached
+        if wasLimit != progress.isLimitReached {
+            DispatchQueue.main.async { [weak self] in
+                self?.toolbarPanel?.contentView?.layoutSubtreeIfNeeded()
+                self?.repositionToolbar()
+            }
+        }
     }
 
     func close() {
@@ -193,6 +214,9 @@ final class SelectionOverlayController {
         toolbarState.aspectRatio = preset
         toolbarState.selectedWindowID = nil
         toolbarState.isFullScreenSelection = false
+        toolbarState.scrollPixelSize = .zero
+        toolbarState.scrollFrameCount = 0
+        toolbarState.scrollLimitReached = false
         let fullBounds = CGRect(origin: .zero, size: targetScreen.frame.size)
         // Leave vertical breathing room for the floating control pill & dimension badge
         let safeBounds = fullBounds.height > 260
@@ -294,6 +318,7 @@ final class SelectionOverlayController {
                 }
             },
             onPrimaryAction: { [weak self] in self?.triggerPrimaryAction() },
+            onFinishScroll: { [weak self] in self?.onFinishScrollCapture?() },
             onPauseResume: { [weak self] in self?.onTogglePause?() },
             onStop: { [weak self] in self?.onStopRecording?() },
             onCancel: { [weak self] in self?.onCancel?() },
@@ -442,6 +467,9 @@ private final class SelectionCanvasView: NSView {
         case .paused:
             borderColor = NSColor.systemAmberFallback
             ctx.setLineDash(phase: 0, lengths: [8, 5])
+        case .scrollingCapture:
+            borderColor = NSColor(red: 0.62, green: 0.42, blue: 0.99, alpha: 0.96)
+            ctx.setLineDash(phase: 0, lengths: [8, 4])
         }
         ctx.setStrokeColor(borderColor.cgColor)
         ctx.setLineWidth(strokeWidth)
@@ -619,6 +647,7 @@ private struct FloatingControlPillView: View {
     let onPickSnapWindow: (SnapWindowCandidate) -> Void
     let onToggleClickHighlight: () -> Void
     let onPrimaryAction: () -> Void
+    let onFinishScroll: () -> Void
     let onPauseResume: () -> Void
     let onStop: () -> Void
     let onCancel: () -> Void
@@ -628,6 +657,8 @@ private struct FloatingControlPillView: View {
         HStack(spacing: 8) {
             if state.mode == .selecting {
                 selectionControls
+            } else if state.mode == .scrollingCapture {
+                scrollingControls
             } else {
                 recordingControls
             }
@@ -900,9 +931,72 @@ private struct FloatingControlPillView: View {
     private var primaryButtonHelp: String {
         switch state.captureMode {
         case .screenshot: return "Ambil Screenshot (Return / Space)"
-        case .scroll: return "Mulai Scrolling Screenshot (Milestone 3)"
+        case .scroll: return "Mulai Scrolling Screenshot — Manual Live-Stitch (Return / Space)"
         case .record: return "Mulai Rekam Layar (Return / Space)"
         }
+    }
+
+    @ViewBuilder
+    private var scrollingControls: some View {
+        let w = Int(state.scrollPixelSize.width)
+        let h = Int(state.scrollPixelSize.height)
+        let fraction = min(1.0, Double(h) / Double(ImageStitcher.maxStitchedHeight))
+
+        HStack(spacing: 7) {
+            Circle()
+                .fill(state.scrollLimitReached ? Color.orange : Color(red: 0.62, green: 0.42, blue: 0.99))
+                .frame(width: 9, height: 9)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(w > 0 ? "\(w) × \(h) px" : "Scroll ke bawah…")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                    if state.scrollLimitReached {
+                        Text("Batas 25.000 px tercapai")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange.opacity(0.22)))
+                    }
+                }
+                ProgressView(value: fraction)
+                    .tint(state.scrollLimitReached ? .orange : Color(red: 0.62, green: 0.42, blue: 0.99))
+                    .frame(width: 150)
+            }
+        }
+
+        Divider().frame(height: 18).overlay(Color.white.opacity(0.18))
+
+        Button {
+            onFinishScroll()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                Text("Done")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color(red: 0.56, green: 0.36, blue: 0.96)))
+        }
+        .buttonStyle(.plain)
+        .help("Selesaikan & jahit Scrolling Screenshot (⌘⇧7)")
+
+        Button {
+            onCancel()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: 25, height: 25)
+                .background(Circle().fill(Color.white.opacity(0.1)))
+        }
+        .buttonStyle(.plain)
+        .help("Batal Scrolling Screenshot (Esc)")
     }
 
     private func modeAccentColor(_ mode: OverlayCaptureMode) -> Color {
