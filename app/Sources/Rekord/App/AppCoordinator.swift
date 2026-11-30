@@ -9,6 +9,7 @@ enum AppSessionState: Equatable {
     case selecting(OverlayCaptureMode)
     case countdown(Int, target: OverlayCaptureMode)
     case capturingScreenshot
+    case scrollingCapture(pixelHeight: Int, frameCount: Int, limitReached: Bool)
     case recording
     case paused
     case stopping
@@ -37,6 +38,7 @@ final class AppCoordinator: ObservableObject {
     private let clickHighlightOverlay = ClickHighlightOverlay()
     private let captureEngine = ScreenCaptureEngine()
     private let screenshotCaptureEngine = ScreenshotCaptureEngine()
+    private let scrollCaptureEngine = ScrollCaptureEngine()
     private let previewController = PreviewExportWindowController()
     private var screenshotPreviewControllers: [UUID: ScreenshotPreviewWindowController] = [:]
     private var lastScreenshotCascadePoint: NSPoint?
@@ -95,7 +97,7 @@ final class AppCoordinator: ObservableObject {
                 cancelSession()
             case .recording, .paused:
                 stopRecording()
-            case .capturingScreenshot, .stopping, .quickExporting:
+            case .capturingScreenshot, .scrollingCapture, .stopping, .quickExporting:
                 break
             }
 
@@ -103,10 +105,16 @@ final class AppCoordinator: ObservableObject {
             switch sessionState {
             case .idle, .previewing:
                 beginSelection(mode: .screenshot)
-            case .selecting:
-                captureScreenshotFromSelection()
+            case .selecting(let mode):
+                if mode == .scroll {
+                    startScrollCaptureFromSelection()
+                } else {
+                    captureScreenshotFromSelection()
+                }
             case .countdown:
                 cancelSession()
+            case .scrollingCapture:
+                finishScrollCapture()
             case .capturingScreenshot, .recording, .paused, .stopping, .quickExporting:
                 break
             }
@@ -403,6 +411,111 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Scrolling Screenshot Lifecycle
+
+    func startScrollCaptureFromSelection() {
+        guard case .selecting = sessionState else { return }
+        lastError = nil
+        menuBarController?.closePopover()
+
+        let countdownSec = settings.countdownSeconds
+        if countdownSec > 0 {
+            sessionState = .countdown(countdownSec, target: .scroll)
+            overlayController.transition(to: .countdown)
+            syncMenuBar()
+
+            countdownHUD.run(seconds: countdownSec, centeredIn: overlayController.selectionGlobalRect) { [weak self] in
+                self?.launchActualScrollCapture()
+            }
+        } else {
+            launchActualScrollCapture()
+        }
+    }
+
+    private func launchActualScrollCapture() {
+        guard let screen = overlayController.targetScreen else {
+            lastError = "Display target tidak ditemukan untuk Scrolling Screenshot."
+            cancelSession()
+            menuBarController?.openPopover()
+            return
+        }
+
+        let displayID = overlayController.targetDisplayID
+        let rect = overlayController.selectionRect
+        let excludedIDs = allExcludedRekordWindowIDs
+        let scaleFactor = screen.backingScaleFactor
+        let showCursor = settings.showCursor
+
+        overlayController.transition(to: .scrollingCapture)
+        sessionState = .scrollingCapture(pixelHeight: 0, frameCount: 0, limitReached: false)
+        syncMenuBar()
+
+        screenshotCaptureTask?.cancel()
+        screenshotCaptureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.screenshotCaptureTask = nil }
+            do {
+                try await self.scrollCaptureEngine.start(
+                    displayID: displayID,
+                    appKitLocalRect: rect,
+                    displaySizePoints: screen.frame.size,
+                    scaleFactor: scaleFactor,
+                    showCursor: showCursor,
+                    excludedWindowNumbers: excludedIDs
+                )
+            } catch {
+                guard !Task.isCancelled else { return }
+                let detail = error.localizedDescription
+                self.lastError = "Gagal memulai Scrolling Screenshot: \(detail)"
+                self.cancelSession()
+                self.permissions.refresh()
+
+                if !self.permissions.hasScreenRecording || detail.localizedCaseInsensitiveContains("TCC") || detail.localizedCaseInsensitiveContains("declined") {
+                    self.presentScreenRecordingPermissionAlert()
+                } else {
+                    self.menuBarController?.openPopover()
+                }
+            }
+        }
+    }
+
+    func finishScrollCapture() {
+        guard case .scrollingCapture = sessionState else { return }
+        sessionState = .capturingScreenshot
+        syncMenuBar()
+        menuBarController?.closePopover()
+        overlayController.close()
+
+        screenshotCaptureTask?.cancel()
+        screenshotCaptureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.screenshotCaptureTask = nil }
+            do {
+                let capture = try await self.scrollCaptureEngine.stopAndFinalize()
+                guard !Task.isCancelled else { return }
+
+                if self.settings.playScreenshotSound {
+                    self.playShutterSound()
+                }
+
+                self.restoreHiddenAuxiliaryWindows()
+
+                if self.settings.quickExportScreenshotEnabled {
+                    await self.performQuickScreenshotExport(capture: capture)
+                } else {
+                    self.openScreenshotPreviewWindow(capture: capture)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.restoreHiddenAuxiliaryWindows()
+                self.lastError = error.localizedDescription
+                self.sessionState = .idle
+                self.syncMenuBar()
+                self.menuBarController?.openPopover()
+            }
+        }
+    }
+
     // MARK: - Video Recording Lifecycle
 
     func startRecordingFromSelection() {
@@ -491,6 +604,7 @@ final class AppCoordinator: ObservableObject {
         screenshotCaptureTask?.cancel()
         screenshotCaptureTask = nil
         captureEngine.abort()
+        scrollCaptureEngine.abort()
         clickHighlightOverlay.stop()
         overlayController.close()
         restoreHiddenAuxiliaryWindows()
@@ -586,13 +700,10 @@ final class AppCoordinator: ObservableObject {
             self?.captureScreenshotFromSelection()
         }
         overlayController.onStartScrollCapture = { [weak self] in
-            guard let self else { return }
-            self.overlayController.close()
-            self.restoreHiddenAuxiliaryWindows()
-            self.sessionState = .idle
-            self.lastError = "Scrolling Screenshot akan tersedia pada Milestone 3."
-            self.syncMenuBar()
-            self.menuBarController?.openPopover()
+            self?.startScrollCaptureFromSelection()
+        }
+        overlayController.onFinishScrollCapture = { [weak self] in
+            self?.finishScrollCapture()
         }
         overlayController.onCaptureModeChanged = { [weak self] mode in
             guard let self else { return }
@@ -630,6 +741,27 @@ final class AppCoordinator: ObservableObject {
         }
 
         captureEngine.onStreamError = { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastError = error.localizedDescription
+                self.cancelSession()
+            }
+        }
+
+        scrollCaptureEngine.onProgressUpdate = { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self, case .scrollingCapture = self.sessionState else { return }
+                self.sessionState = .scrollingCapture(
+                    pixelHeight: progress.pixelHeight,
+                    frameCount: progress.acceptedFrameCount,
+                    limitReached: progress.isLimitReached
+                )
+                self.overlayController.updateScrollProgress(progress)
+                self.syncMenuBar()
+            }
+        }
+
+        scrollCaptureEngine.onStreamError = { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastError = error.localizedDescription

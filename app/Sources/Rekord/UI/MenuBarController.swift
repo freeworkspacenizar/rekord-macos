@@ -59,6 +59,10 @@ final class MenuBarController: NSObject {
             button.title = " …"
             button.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "Capturing")
             button.contentTintColor = .systemBlue
+        case .scrollingCapture(let height, _, let limitReached):
+            button.title = limitReached ? " MAX" : (height > 0 ? " \(height)px" : " …")
+            button.image = NSImage(systemSymbolName: "arrow.up.and.down.text.horizontal", accessibilityDescription: "Scrolling Capture")
+            button.contentTintColor = limitReached ? .systemOrange : .systemPurple
         case .recording:
             button.title = " " + RecordingTimeline.formatDuration(elapsed)
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")
@@ -335,19 +339,26 @@ private struct MenuBarPopoverView: View {
         case .selecting(let mode):
             HStack(spacing: 8) {
                 Button {
-                    if mode == .screenshot {
+                    switch mode {
+                    case .screenshot:
                         coordinator.captureScreenshotFromSelection()
-                    } else {
+                    case .scroll:
+                        coordinator.startScrollCaptureFromSelection()
+                    case .record:
                         coordinator.startRecordingFromSelection()
                     }
                 } label: {
-                    Text(mode == .screenshot ? "Ambil Screenshot" : "Mulai Rekam")
+                    Text(mode == .screenshot ? "Ambil Screenshot" : (mode == .scroll ? "Mulai Scroll" : "Mulai Rekam"))
                         .font(.system(size: 12.5, weight: .semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: 8)
-                                .fill(mode == .screenshot ? Color(red: 0.16, green: 0.52, blue: 0.98) : Color(red: 0.96, green: 0.27, blue: 0.24))
+                                .fill(
+                                    mode == .screenshot
+                                        ? Color(red: 0.16, green: 0.52, blue: 0.98)
+                                        : (mode == .scroll ? Color(red: 0.56, green: 0.36, blue: 0.96) : Color(red: 0.96, green: 0.27, blue: 0.24))
+                                )
                         )
                         .foregroundStyle(.white)
                 }
@@ -374,6 +385,37 @@ private struct MenuBarPopoverView: View {
                 Text("Mengambil screenshot…")
                     .font(.system(size: 12.5, weight: .medium))
                 Spacer()
+            }
+
+        case .scrollingCapture(let height, let frames, let limitReached):
+            VStack(spacing: 8) {
+                HStack {
+                    Circle()
+                        .fill(limitReached ? Color.orange : Color.purple)
+                        .frame(width: 8, height: 8)
+                    Text(limitReached ? "Batas 25.000 px tercapai" : "Scrolling Capture…")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text("\(height) px • \(frames)f")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        coordinator.finishScrollCapture()
+                    } label: {
+                        Label("Done", systemImage: "checkmark")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color(red: 0.56, green: 0.36, blue: 0.96)))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button("Batal") {
+                        coordinator.cancelSession()
+                    }
+                }
             }
 
         case .recording, .paused:
