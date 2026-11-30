@@ -264,11 +264,89 @@ struct RekordTestRunner {
                 try expect(reloaded.countdownSeconds == 3, "countdownSeconds")
 
                 let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
-                let first = try reloaded.makeOutputFileURL(fileExtension: "gif", date: fixedDate)
+                let first = try reloaded.makeOutputFileURL(kind: .video, fileExtension: "gif", date: fixedDate)
                 try Data("x".utf8).write(to: first)
-                let second = try reloaded.makeOutputFileURL(fileExtension: "gif", date: fixedDate)
+                let second = try reloaded.makeOutputFileURL(kind: .video, fileExtension: "gif", date: fixedDate)
+                try expect(first.lastPathComponent.hasPrefix("Rekord_Video_"), "video prefix \(first.lastPathComponent)")
                 try expect(first.lastPathComponent != second.lastPathComponent, "collision")
                 try expect(second.lastPathComponent.hasSuffix("_2.gif"), "suffix _2")
+
+                let shot1 = try reloaded.makeOutputFileURL(kind: .screenshot, fileExtension: "png", date: fixedDate)
+                try Data("x".utf8).write(to: shot1)
+                let shot2 = try reloaded.makeOutputFileURL(kind: .screenshot, fileExtension: "png", date: fixedDate)
+                try expect(shot1.lastPathComponent.hasPrefix("Rekord_Shot_"), "shot prefix \(shot1.lastPathComponent)")
+                try expect(shot2.lastPathComponent.hasSuffix("_2.png"), "shot suffix _2")
+            }),
+            ("Output directory defaults to Documents/Rekord, migrates legacy Movies/Rekord once, and preserves custom folders", {
+                try expect(AppSettings.defaultOutputDirectoryURL.path.hasSuffix("/Documents/Rekord"), "default path \(AppSettings.defaultOutputDirectoryURL.path)")
+                try expect(AppSettings.legacyDefaultOutputDirectoryURL.path.hasSuffix("/Movies/Rekord"), "legacy path \(AppSettings.legacyDefaultOutputDirectoryURL.path)")
+
+                // 1. Legacy Movies/Rekord migrates once to Documents/Rekord
+                let legacySuite = "com.rekord.tests.legacy.\(UUID().uuidString)"
+                guard let legacyDefaults = UserDefaults(suiteName: legacySuite) else {
+                    throw TestFailure(description: "failed to create legacy suite")
+                }
+                defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+                legacyDefaults.set(AppSettings.legacyDefaultOutputDirectoryURL.path, forKey: "outputDirectoryPath")
+
+                let migrated = AppSettings(defaults: legacyDefaults)
+                try expect(migrated.outputDirectoryPath == AppSettings.defaultOutputDirectoryURL.path, "expected migration to Documents/Rekord, got \(migrated.outputDirectoryPath)")
+
+                // 2. Custom directory is preserved untouched
+                let customSuite = "com.rekord.tests.custom.\(UUID().uuidString)"
+                guard let customDefaults = UserDefaults(suiteName: customSuite) else {
+                    throw TestFailure(description: "failed to create custom suite")
+                }
+                defer { customDefaults.removePersistentDomain(forName: customSuite) }
+                let customPath = "/tmp/MyCustomRekordFolder"
+                customDefaults.set(customPath, forKey: "outputDirectoryPath")
+
+                let preserved = AppSettings(defaults: customDefaults)
+                try expect(preserved.outputDirectoryPath == customPath, "expected custom path preserved, got \(preserved.outputDirectoryPath)")
+            }),
+            ("Screenshot settings have expected defaults and persist across reloads", {
+                let suiteName = "com.rekord.tests.shot.\(UUID().uuidString)"
+                guard let defaults = UserDefaults(suiteName: suiteName) else {
+                    throw TestFailure(description: "failed to create screenshot settings suite")
+                }
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+
+                let settings = AppSettings(defaults: defaults)
+                try expect(settings.quickExportScreenshotEnabled == false, "default quickExportScreenshotEnabled")
+                try expect(settings.defaultScreenshotFormat == .png, "default screenshot format")
+                try expect(settings.defaultScreenshotScaleMode == .native2x, "default screenshot scale")
+                try expect(settings.defaultScreenshotCustomWidth == 1440, "default screenshot custom width")
+                try expect(settings.defaultScreenshotQuality == 82, "default screenshot quality")
+                try expect(settings.defaultScreenshotLosslessWebP == false, "default lossless webp")
+                try expect(settings.defaultPDFPageSize == .autoFit, "default PDF page size")
+                try expect(settings.windowCaptureIncludeShadow == true, "default window shadow")
+                try expect(settings.playScreenshotSound == true, "default shutter sound")
+
+                try expect(ScreenshotFormat.avif.maxQuality == 99, "avif maxQuality")
+                try expect(ScreenshotFormat.jpg.maxQuality == 100, "jpg maxQuality")
+                try expect(ScreenshotFormat.webp.supportsLosslessToggle == true, "webp lossless toggle")
+                try expect(ScreenshotFormat.avif.supportsLosslessToggle == false, "avif lossless toggle")
+
+                settings.quickExportScreenshotEnabled = true
+                settings.defaultScreenshotFormat = .avif
+                settings.defaultScreenshotScaleMode = .custom
+                settings.defaultScreenshotCustomWidth = 1920
+                settings.defaultScreenshotQuality = 90
+                settings.defaultScreenshotLosslessWebP = true
+                settings.defaultPDFPageSize = .a4
+                settings.windowCaptureIncludeShadow = false
+                settings.playScreenshotSound = false
+
+                let reloaded = AppSettings(defaults: defaults)
+                try expect(reloaded.quickExportScreenshotEnabled == true, "reload quickExportScreenshotEnabled")
+                try expect(reloaded.defaultScreenshotFormat == .avif, "reload format")
+                try expect(reloaded.defaultScreenshotScaleMode == .custom, "reload scale")
+                try expect(reloaded.defaultScreenshotCustomWidth == 1920, "reload custom width")
+                try expect(reloaded.defaultScreenshotQuality == 90, "reload quality")
+                try expect(reloaded.defaultScreenshotLosslessWebP == true, "reload lossless webp")
+                try expect(reloaded.defaultPDFPageSize == .a4, "reload pdf page size")
+                try expect(reloaded.windowCaptureIncludeShadow == false, "reload window shadow")
+                try expect(reloaded.playScreenshotSound == false, "reload shutter sound")
             })
         ]
 
