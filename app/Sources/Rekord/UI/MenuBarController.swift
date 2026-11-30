@@ -114,12 +114,22 @@ private struct MenuBarPopoverView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var permissions: PermissionsManager
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var didJustCopyLastExport = false
 
-    private let rekordCrimson = Color(red: 0.94, green: 0.27, blue: 0.24)
+    private let captureBlue = Color(red: 0.28, green: 0.63, blue: 1.0)
+    private let rekordCrimson = Color(red: 0.96, green: 0.29, blue: 0.27)
     private let surfaceFill = Color.primary.opacity(0.055)
     private let borderStroke = Color.primary.opacity(0.095)
     private let rowRule = Color.primary.opacity(0.075)
+
+    private var recessedTrayFill: Color {
+        colorScheme == .dark ? Color.black.opacity(0.22) : Color.black.opacity(0.035)
+    }
+
+    private var recessedTrayBorder: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.08)
+    }
 
     init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -234,10 +244,10 @@ private struct MenuBarPopoverView: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(surfaceFill)
+                    .fill(recessedTrayFill)
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(borderStroke, lineWidth: 1)
+                            .strokeBorder(recessedTrayBorder, lineWidth: 1)
                     )
             )
 
@@ -374,7 +384,7 @@ private struct MenuBarPopoverView: View {
                         subtitle: "\(settings.defaultScreenshotFormat.rawValue) · \(settings.defaultScreenshotScaleMode.rawValue)",
                         shortcut: GlobalHotkeyManager.screenshotShortcutLabel,
                         systemImage: "camera.viewfinder",
-                        iconColor: .primary
+                        accentColor: captureBlue
                     ) {
                         coordinator.beginSelection(mode: .screenshot)
                     }
@@ -384,7 +394,7 @@ private struct MenuBarPopoverView: View {
                         subtitle: "\(settings.defaultFormat.rawValue) · \(settings.defaultFPS) fps",
                         shortcut: GlobalHotkeyManager.recordShortcutLabel,
                         systemImage: "record.circle.fill",
-                        iconColor: rekordCrimson
+                        accentColor: rekordCrimson
                     ) {
                         coordinator.beginSelection(mode: .record)
                     }
@@ -393,7 +403,8 @@ private struct MenuBarPopoverView: View {
                 CaptureWideRowButton(
                     title: "Scrolling Screenshot",
                     meta: "Manual live-stitch",
-                    systemImage: "arrow.up.and.down.text.horizontal"
+                    systemImage: "arrow.up.and.down.text.horizontal",
+                    accentColor: captureBlue
                 ) {
                     coordinator.beginSelection(mode: .scroll)
                 }
@@ -421,9 +432,9 @@ private struct MenuBarPopoverView: View {
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(mode == .record ? rekordCrimson : Color.primary)
+                            .fill(mode == .record ? rekordCrimson : captureBlue)
                     )
-                    .foregroundStyle(mode == .record ? Color.white : Color(nsColor: .windowBackgroundColor))
+                    .foregroundStyle(Color.white)
                 }
                 .buttonStyle(.plain)
 
@@ -470,7 +481,7 @@ private struct MenuBarPopoverView: View {
             VStack(spacing: 9) {
                 HStack {
                     Circle()
-                        .fill(limitReached ? Color.orange : Color.primary)
+                        .fill(limitReached ? Color.orange : captureBlue)
                         .frame(width: 7, height: 7)
                     Text(limitReached ? "Batas 25.000 px tercapai" : "Scrolling Capture")
                         .font(.system(size: 12, weight: .semibold))
@@ -481,7 +492,7 @@ private struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 ProgressView(value: min(1.0, Double(height) / Double(ImageStitcher.maxStitchedHeight)))
-                    .tint(limitReached ? .orange : .primary)
+                    .tint(limitReached ? .orange : captureBlue)
                 HStack(spacing: 8) {
                     Button {
                         coordinator.finishScrollCapture()
@@ -490,8 +501,8 @@ private struct MenuBarPopoverView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary))
-                            .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(captureBlue))
+                            .foregroundStyle(Color.white)
                     }
                     .buttonStyle(.plain)
 
@@ -604,27 +615,38 @@ private struct CaptureTileButton: View {
     let subtitle: String
     let shortcut: String
     let systemImage: String
-    let iconColor: Color
+    let accentColor: Color
     let action: () -> Void
 
     @State private var isHovering = false
 
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center) {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(iconColor)
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .top) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .fill(accentColor.opacity(isHovering ? 0.26 : 0.17))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .strokeBorder(accentColor.opacity(isHovering ? 0.38 : 0.24), lineWidth: 1)
+                            )
+                        Image(systemName: systemImage)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(accentColor)
+                    }
+                    .frame(width: 28, height: 28)
+
                     Spacer()
+
                     Text(shortcut)
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.primary.opacity(0.06))
+                                .fill(Color.primary.opacity(0.055))
                         )
                 }
 
@@ -641,14 +663,25 @@ private struct CaptureTileButton: View {
             .padding(11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(isHovering ? 0.11 : 0.06))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(isHovering ? 0.20 : 0.10), lineWidth: 1)
-                    )
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(isHovering ? 0.055 : 0.035))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    accentColor.opacity(isHovering ? 0.15 : 0.085),
+                                    accentColor.opacity(isHovering ? 0.065 : 0.03)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(accentColor.opacity(isHovering ? 0.40 : 0.20), lineWidth: 1)
+                }
             )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -663,6 +696,7 @@ private struct CaptureWideRowButton: View {
     let title: String
     let meta: String
     let systemImage: String
+    let accentColor: Color
     let action: () -> Void
 
     @State private var isHovering = false
@@ -672,32 +706,35 @@ private struct CaptureWideRowButton: View {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.88))
-                    .frame(width: 18)
+                    .foregroundStyle(accentColor.opacity(isHovering ? 1.0 : 0.82))
+                    .frame(width: 20)
 
                 Text(title)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(isHovering ? Color.primary : Color.primary.opacity(0.88))
 
                 Spacer()
 
                 Text(meta)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.secondary.opacity(0.85))
 
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(isHovering ? accentColor.opacity(0.90) : Color.secondary.opacity(0.55))
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(isHovering ? 0.11 : 0.06))
+                    .fill(Color.primary.opacity(isHovering ? 0.075 : 0.038))
                     .overlay(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(isHovering ? 0.20 : 0.10), lineWidth: 1)
+                            .strokeBorder(
+                                isHovering ? accentColor.opacity(0.24) : Color.primary.opacity(0.08),
+                                lineWidth: 1
+                            )
                     )
             )
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
