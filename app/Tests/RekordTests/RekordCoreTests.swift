@@ -995,6 +995,92 @@ struct RekordTestRunner {
                     throw TestFailure(description: "failed to open stitched_a4.pdf")
                 }
                 try expect(pdfDoc.numberOfPages >= 2, "expected >= 2 A4 pages for tall stitched image, got \(pdfDoc.numberOfPages)")
+            }),
+            ("ImageStitcher stitches realistic white-background article text pages, fast 65% scroll steps, and materializes compact strips without retaining full frames", {
+                let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                let vw = 400, vh = 400
+                let headerH = 50, footerH = 30
+
+                // Realistic white-background article page with dark text-like paragraphs, whitespace gaps, and sticky header/footer
+                func renderArticleViewport(scrollY: Int) -> CGImage {
+                    let ctx = CGContext(
+                        data: nil, width: vw, height: vh, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    )!
+                    ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: 0, width: vw, height: vh))
+
+                    // Draw paragraphs with realistic repeating whitespace gaps and line heights
+                    for lineIdx in 0..<120 {
+                        let pageY = lineIdx * 24 + 60
+                        let screenY = pageY - scrollY
+                        guard screenY >= -20 && screenY < vh + 20 else { continue }
+                        // Every 5th line is a blank paragraph gap (creates realistic uniform whitespace regions!)
+                        if lineIdx % 5 == 4 { continue }
+                        let cgY = vh - 1 - screenY
+                        let lineW = 140 + ((lineIdx * 43 + 19) % 190)
+                        ctx.setFillColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 1.0)
+                        ctx.fill(CGRect(x: 24, y: cgY, width: lineW, height: 7))
+                        // Distinct short accent pill every 7 lines
+                        if lineIdx % 7 == 0 {
+                            ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+                            ctx.fill(CGRect(x: 24 + lineW + 8, y: cgY, width: 22, height: 7))
+                        }
+                    }
+
+                    // Simulated right-edge moving scrollbar thumb (must not break sticky detection!)
+                    let thumbY = max(footerH + 6, min(vh - headerH - 46, vh - headerH - 46 - (scrollY / 6)))
+                    ctx.setFillColor(red: 0.65, green: 0.65, blue: 0.68, alpha: 1.0)
+                    ctx.fill(CGRect(x: vw - 8, y: thumbY, width: 5, height: 40))
+
+                    // Sticky Header & Footer
+                    ctx.setFillColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: vh - headerH, width: vw, height: headerH))
+                    ctx.setFillColor(red: 0.85, green: 0.85, blue: 0.87, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: vh - headerH, width: vw, height: 2))
+
+                    ctx.setFillColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: 0, width: vw, height: footerH))
+                    return ctx.makeImage()!
+                }
+
+                // 1. Article page with repeating prose & whitespace gaps (dy = 96 px per step x 4 steps)
+                let articleStitcher = ImageStitcher()
+                for step in 0..<5 {
+                    articleStitcher.appendFrame(renderArticleViewport(scrollY: step * 96))
+                }
+                try expect(articleStitcher.progress.acceptedFrameCount == 5, "expected all 5 article frames accepted, got \(articleStitcher.progress.acceptedFrameCount)")
+                guard let articleOut = articleStitcher.finalize() else {
+                    throw TestFailure(description: "article finalize nil")
+                }
+                let expectedArticleH = vh + 4 * 96
+                try expect(abs(articleOut.height - expectedArticleH) <= 6, "expected article height ~\(expectedArticleH), got \(articleOut.height)")
+
+                // Verify upward scroll on article page is still rejected
+                let upStitcher = ImageStitcher()
+                upStitcher.appendFrame(renderArticleViewport(scrollY: 192))
+                upStitcher.appendFrame(renderArticleViewport(scrollY: 96)) // scrolled UP
+                try expect(upStitcher.progress.acceptedFrameCount == 1, "upward article scroll should be rejected, got \(upStitcher.progress.acceptedFrameCount)")
+
+                // 2. Fast scroll step: dy = 210 px (~65% of 320px scrolling viewport)
+                let fastStitcher = ImageStitcher()
+                fastStitcher.appendFrame(renderArticleViewport(scrollY: 0))
+                fastStitcher.appendFrame(renderArticleViewport(scrollY: 210))
+                fastStitcher.appendFrame(renderArticleViewport(scrollY: 420))
+                try expect(fastStitcher.progress.acceptedFrameCount == 3, "expected fast 65% scroll steps accepted, got \(fastStitcher.progress.acceptedFrameCount)")
+                guard let fastOut = fastStitcher.finalize() else {
+                    throw TestFailure(description: "fast finalize nil")
+                }
+                try expect(abs(fastOut.height - (vh + 420)) <= 6, "expected fast stitched height ~\(vh + 420), got \(fastOut.height)")
+
+                // 3. Verify materialized strips do NOT retain full-frame bitmaps
+                let memStitcher = ImageStitcher()
+                memStitcher.appendFrame(renderArticleViewport(scrollY: 0))
+                memStitcher.appendFrame(renderArticleViewport(scrollY: 60))
+                let fullFrameBytes = vw * vh * 4
+                let stripBackingBytes = memStitcher.debugTotalRetainedStripBytes
+                // Base (~370px) + 60px strip should be ~430 rows, far less than 2 full frames (800 rows)!
+                try expect(stripBackingBytes < Int(Double(fullFrameBytes) * 1.4), "strips retained full parent bitmaps: \(stripBackingBytes) vs fullFrame \(fullFrameBytes)")
             })
         ]
 

@@ -4,14 +4,17 @@ import Foundation
 enum GlobalHotkeyAction: Equatable, Sendable {
     case record
     case screenshot
+    case cancelEscape
 }
 
 /// Registers system-wide macOS hotkeys using Carbon's RegisterEventHotKey
-/// so recording (`⌘⇧6`) and screenshot (`⌘⇧7`) can be triggered from any app without Accessibility permissions.
+/// so recording (`⌘⇧6`), screenshot (`⌘⇧7`), and temporary mid-scroll `Esc` cancel work from any app
+/// without requiring Accessibility permissions.
 @MainActor
 final class GlobalHotkeyManager {
     private var recordHotKeyRef: EventHotKeyRef?
     private var screenshotHotKeyRef: EventHotKeyRef?
+    private var escapeHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private let onTrigger: @MainActor (GlobalHotkeyAction) -> Void
 
@@ -22,6 +25,7 @@ final class GlobalHotkeyManager {
     private static let signature: OSType = 0x524B5244 // 'RKRD'
     private static let recordID: UInt32 = 1
     private static let screenshotID: UInt32 = 2
+    private static let escapeID: UInt32 = 3
 
     init(onTrigger: @escaping @MainActor (GlobalHotkeyAction) -> Void) {
         self.onTrigger = onTrigger
@@ -33,6 +37,9 @@ final class GlobalHotkeyManager {
         }
         if let screenshotHotKeyRef {
             UnregisterEventHotKey(screenshotHotKeyRef)
+        }
+        if let escapeHotKeyRef {
+            UnregisterEventHotKey(escapeHotKeyRef)
         }
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
@@ -62,11 +69,19 @@ final class GlobalHotkeyManager {
                     nil,
                     &hotKeyID
                 )
-                guard err == noErr else { return noErr }
+                guard err == noErr, hotKeyID.signature == GlobalHotkeyManager.signature else {
+                    return noErr
+                }
 
-                let action: GlobalHotkeyAction = (hotKeyID.id == GlobalHotkeyManager.screenshotID)
-                    ? .screenshot
-                    : .record
+                let action: GlobalHotkeyAction
+                switch hotKeyID.id {
+                case GlobalHotkeyManager.screenshotID:
+                    action = .screenshot
+                case GlobalHotkeyManager.escapeID:
+                    action = .cancelEscape
+                default:
+                    action = .record
+                }
 
                 let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in
@@ -105,7 +120,29 @@ final class GlobalHotkeyManager {
         )
     }
 
+    /// Temporarily registers global `Esc` while Scrolling Capture (click-through overlay) or Countdown is active.
+    func registerTemporaryEscapeCancel() {
+        guard escapeHotKeyRef == nil, eventHandlerRef != nil else { return }
+        let escapeKeyID = EventHotKeyID(signature: Self.signature, id: Self.escapeID)
+        RegisterEventHotKey(
+            UInt32(kVK_Escape),
+            0,
+            escapeKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &escapeHotKeyRef
+        )
+    }
+
+    func unregisterTemporaryEscapeCancel() {
+        if let escapeHotKeyRef {
+            UnregisterEventHotKey(escapeHotKeyRef)
+            self.escapeHotKeyRef = nil
+        }
+    }
+
     func unregister() {
+        unregisterTemporaryEscapeCancel()
         if let recordHotKeyRef {
             UnregisterEventHotKey(recordHotKeyRef)
             self.recordHotKeyRef = nil

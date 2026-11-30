@@ -22,12 +22,14 @@ enum ScrollCaptureError: LocalizedError {
 
 /// Deep module driving ScreenCaptureKit `SCStream` (~8 fps) into `ImageStitcher`
 /// for Manual Scroll Live-Stitch screenshots (zero Accessibility permissions required).
+/// Guarded by a monotonic `sessionGeneration` so start/abort/finalize races can never leak a stream or wipe a newer session.
 final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let sampleQueue = DispatchQueue(label: "com.rekord.scrollcapture.samples", qos: .userInitiated)
     private let stateLock = NSLock()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let stitcher = ImageStitcher()
 
+    private var sessionGeneration: UInt64 = 0
     private var stream: SCStream?
     private var isStopping = false
     private var pausedAtLimit = false
@@ -44,7 +46,18 @@ final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         showCursor: Bool,
         excludedWindowNumbers: Set<CGWindowID>
     ) async throws {
+        let myGen: UInt64 = stateLock.withLock {
+            sessionGeneration &+= 1
+            stitcher.reset()
+            isStopping = false
+            pausedAtLimit = false
+            self.scaleFactor = max(1.0, scaleFactor)
+            return sessionGeneration
+        }
+
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard isGenerationActive(myGen), !Task.isCancelled else { return }
+
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw ScrollCaptureError.displayNotFound
         }
@@ -70,24 +83,27 @@ final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
         config.queueDepth = 4
         config.capturesAudio = false
 
-        stateLock.withLock {
-            self.stitcher.reset()
-            self.isStopping = false
-            self.pausedAtLimit = false
-            self.scaleFactor = safeScale
-        }
-
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             try await newStream.startCapture()
         } catch {
-            abort()
+            if isGenerationActive(myGen) {
+                abort()
+            }
             throw error
         }
 
-        stateLock.withLock {
+        // Check generation again after async `startCapture()` — if aborted/cancelled mid-startup, stop the orphan stream immediately.
+        let installed: Bool = stateLock.withLock {
+            guard sessionGeneration == myGen, !isStopping, !Task.isCancelled else {
+                return false
+            }
             self.stream = newStream
+            return true
+        }
+        if !installed {
+            try? await newStream.stopCapture()
         }
     }
 
@@ -131,11 +147,12 @@ final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func abort() {
-        let activeStream: SCStream? = stateLock.withLock {
+        let (activeStream, abortedGen): (SCStream?, UInt64) = stateLock.withLock {
+            sessionGeneration &+= 1
             isStopping = true
             let s = stream
             stream = nil
-            return s
+            return (s, sessionGeneration)
         }
 
         Task { [weak self] in
@@ -148,8 +165,17 @@ final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     continuation.resume()
                 }
             }
-            self.stitcher.reset()
+            // Only reset stitcher if no newer session has started since this abort.
+            self.stateLock.withLock {
+                if self.sessionGeneration == abortedGen {
+                    self.stitcher.reset()
+                }
+            }
         }
+    }
+
+    private func isGenerationActive(_ gen: UInt64) -> Bool {
+        stateLock.withLock { sessionGeneration == gen && !isStopping }
     }
 
     // MARK: - SCStreamOutput
@@ -157,7 +183,9 @@ final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
 
-        let shouldProcess: Bool = stateLock.withLock { !isStopping && !pausedAtLimit }
+        let shouldProcess: Bool = stateLock.withLock {
+            !isStopping && !pausedAtLimit && (self.stream === stream || self.stream == nil)
+        }
         guard shouldProcess else { return }
 
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
@@ -199,8 +227,10 @@ final class ScrollCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate, @un
     // MARK: - SCStreamDelegate
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let ignoreError: Bool = stateLock.withLock { isStopping || pausedAtLimit }
-        if !ignoreError {
+        let shouldForward: Bool = stateLock.withLock {
+            !isStopping && !pausedAtLimit && self.stream === stream
+        }
+        if shouldForward {
             onStreamError?(error)
         }
     }

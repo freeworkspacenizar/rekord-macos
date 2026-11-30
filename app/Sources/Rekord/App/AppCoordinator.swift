@@ -118,6 +118,14 @@ final class AppCoordinator: ObservableObject {
             case .capturingScreenshot, .recording, .paused, .stopping, .quickExporting:
                 break
             }
+
+        case .cancelEscape:
+            switch sessionState {
+            case .scrollingCapture, .countdown:
+                cancelSession()
+            default:
+                hotkeyManager?.unregisterTemporaryEscapeCancel()
+            }
         }
     }
 
@@ -448,6 +456,7 @@ final class AppCoordinator: ObservableObject {
 
         overlayController.transition(to: .scrollingCapture)
         sessionState = .scrollingCapture(pixelHeight: 0, frameCount: 0, limitReached: false)
+        hotkeyManager?.registerTemporaryEscapeCancel()
         syncMenuBar()
 
         screenshotCaptureTask?.cancel()
@@ -481,6 +490,7 @@ final class AppCoordinator: ObservableObject {
 
     func finishScrollCapture() {
         guard case .scrollingCapture = sessionState else { return }
+        hotkeyManager?.unregisterTemporaryEscapeCancel()
         sessionState = .capturingScreenshot
         syncMenuBar()
         menuBarController?.closePopover()
@@ -600,6 +610,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func cancelSession() {
+        hotkeyManager?.unregisterTemporaryEscapeCancel()
         countdownHUD.cancel()
         screenshotCaptureTask?.cancel()
         screenshotCaptureTask = nil
