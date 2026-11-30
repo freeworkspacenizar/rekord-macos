@@ -40,7 +40,7 @@ final class AppCoordinator: ObservableObject {
         setupCallbacks()
         menuBarController = MenuBarController(coordinator: self)
 
-        hotkeyManager = GlobalHotkeyManager { [weak self] in
+        hotkeyManager = GlobalHotkeyManager { [weak self] _ in
             self?.handleGlobalHotkey()
         }
         hotkeyManager?.register()

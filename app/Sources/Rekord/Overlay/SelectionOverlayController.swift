@@ -9,18 +9,45 @@ enum OverlayMode: Equatable {
     case paused
 }
 
+enum OverlayCaptureMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case screenshot = "Screenshot"
+    case scroll = "Scroll"
+    case record = "Record"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .screenshot: return "Shot"
+        case .scroll: return "Scroll"
+        case .record: return "Record"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .screenshot: return "camera.viewfinder"
+        case .scroll: return "arrow.up.and.down.text.horizontal"
+        case .record: return "record.circle"
+        }
+    }
+}
+
 @MainActor
 final class OverlayToolbarState: ObservableObject {
     @Published var mode: OverlayMode = .selecting
+    @Published var captureMode: OverlayCaptureMode = .record
     @Published var aspectRatio: AspectRatioPreset = .free
     @Published var selectionSize: CGSize = CGSize(width: 640, height: 400)
     @Published var elapsedSeconds: TimeInterval = 0
     @Published var snapCandidates: [SnapWindowCandidate] = []
     @Published var showSnapPopover: Bool = false
+    @Published var selectedWindowID: CGWindowID? = nil
+    @Published var isFullScreenSelection: Bool = false
 }
 
 /// Manages the transparent full-screen selection overlay window + floating frosted-glass control pill.
-/// Both windows are excluded from ScreenCaptureKit so neither borders nor controls appear in the recorded output.
+/// Both windows are excluded from ScreenCaptureKit so neither borders nor controls appear in the captured output.
 @MainActor
 final class SelectionOverlayController {
     private var overlayPanel: KeyableOverlayPanel?
@@ -33,12 +60,19 @@ final class SelectionOverlayController {
     let toolbarState = OverlayToolbarState()
     let settings: AppSettings
 
+    var activeCaptureMode: OverlayCaptureMode { toolbarState.captureMode }
+    var selectedWindowID: CGWindowID? { toolbarState.selectedWindowID }
+    var isFullScreenSelection: Bool { toolbarState.isFullScreenSelection }
+
     var onStartRecording: (() -> Void)?
+    var onCaptureScreenshot: (() -> Void)?
+    var onStartScrollCapture: (() -> Void)?
     var onStopRecording: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onCancel: (() -> Void)?
     var onPanDuringRecording: ((CGRect) -> Void)?
     var onRequestAccessibility: (() -> Void)?
+    var onCaptureModeChanged: ((OverlayCaptureMode) -> Void)?
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -67,7 +101,7 @@ final class SelectionOverlayController {
     }
 
     @discardableResult
-    func showForSelection() -> Bool {
+    func showForSelection(initialMode: OverlayCaptureMode = .record) -> Bool {
         let mouseLoc = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouseLoc) }) ?? NSScreen.main ?? NSScreen.screens.first else {
             return false
@@ -82,9 +116,12 @@ final class SelectionOverlayController {
         }
 
         toolbarState.mode = .selecting
+        toolbarState.captureMode = initialMode
         toolbarState.elapsedSeconds = 0
         toolbarState.selectionSize = selectionRect.size
         toolbarState.showSnapPopover = false
+        toolbarState.selectedWindowID = nil
+        toolbarState.isFullScreenSelection = false
 
         buildWindowsIfNeeded(on: screen)
         updateCanvasAndToolbar()
@@ -94,6 +131,24 @@ final class SelectionOverlayController {
         toolbarPanel?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
         return true
+    }
+
+    func setCaptureMode(_ mode: OverlayCaptureMode) {
+        guard toolbarState.captureMode != mode else { return }
+        toolbarState.captureMode = mode
+        toolbarState.showSnapPopover = false
+        onCaptureModeChanged?(mode)
+        updateCanvasAndToolbar()
+    }
+
+    func selectFullScreen() {
+        guard let targetScreen else { return }
+        toolbarState.aspectRatio = .free
+        toolbarState.showSnapPopover = false
+        toolbarState.selectedWindowID = nil
+        toolbarState.isFullScreenSelection = true
+        selectionRect = CGRect(origin: .zero, size: targetScreen.frame.size)
+        updateCanvasAndToolbar()
     }
 
     func transition(to mode: OverlayMode) {
@@ -136,6 +191,8 @@ final class SelectionOverlayController {
     func applyAspectRatio(_ preset: AspectRatioPreset) {
         guard let targetScreen else { return }
         toolbarState.aspectRatio = preset
+        toolbarState.selectedWindowID = nil
+        toolbarState.isFullScreenSelection = false
         let fullBounds = CGRect(origin: .zero, size: targetScreen.frame.size)
         // Leave vertical breathing room for the floating control pill & dimension badge
         let safeBounds = fullBounds.height > 260
@@ -148,6 +205,8 @@ final class SelectionOverlayController {
     func snapToWindow(_ candidate: SnapWindowCandidate) {
         toolbarState.aspectRatio = .free
         toolbarState.showSnapPopover = false
+        toolbarState.selectedWindowID = candidate.id
+        toolbarState.isFullScreenSelection = false
         selectionRect = candidate.appKitLocalRect
         updateCanvasAndToolbar()
     }
@@ -195,7 +254,7 @@ final class SelectionOverlayController {
         panel.onEscape = { [weak self] in self?.onCancel?() }
         panel.onReturnOrSpace = { [weak self] in
             guard let self, self.toolbarState.mode == .selecting else { return }
-            self.onStartRecording?()
+            self.triggerPrimaryAction()
         }
 
         let canvas = SelectionCanvasView(frame: CGRect(origin: .zero, size: screen.frame.size))
@@ -205,6 +264,13 @@ final class SelectionOverlayController {
             guard let self else { return }
             self.selectionRect = newRect
             self.toolbarState.selectionSize = newRect.size
+            // Manual resize or move switches cleanly back to Area Capture
+            if self.toolbarState.selectedWindowID != nil {
+                self.toolbarState.selectedWindowID = nil
+            }
+            if self.toolbarState.isFullScreenSelection {
+                self.toolbarState.isFullScreenSelection = false
+            }
             self.repositionToolbar()
         }
         panel.contentView = canvas
@@ -212,7 +278,9 @@ final class SelectionOverlayController {
         let pillView = FloatingControlPillView(
             state: toolbarState,
             settings: settings,
+            onSelectCaptureMode: { [weak self] mode in self?.setCaptureMode(mode) },
             onSelectRatio: { [weak self] ratio in self?.applyAspectRatio(ratio) },
+            onSelectFullScreen: { [weak self] in self?.selectFullScreen() },
             onOpenSnap: { [weak self] in
                 self?.refreshSnapCandidates()
                 self?.toolbarState.showSnapPopover.toggle()
@@ -225,7 +293,7 @@ final class SelectionOverlayController {
                     self.onRequestAccessibility?()
                 }
             },
-            onRecord: { [weak self] in self?.onStartRecording?() },
+            onPrimaryAction: { [weak self] in self?.triggerPrimaryAction() },
             onPauseResume: { [weak self] in self?.onTogglePause?() },
             onStop: { [weak self] in self?.onStopRecording?() },
             onCancel: { [weak self] in self?.onCancel?() },
@@ -250,6 +318,17 @@ final class SelectionOverlayController {
         self.overlayPanel = panel
         self.canvasView = canvas
         self.toolbarPanel = pillPanel
+    }
+
+    private func triggerPrimaryAction() {
+        switch toolbarState.captureMode {
+        case .screenshot:
+            onCaptureScreenshot?()
+        case .scroll:
+            onStartScrollCapture?()
+        case .record:
+            onStartRecording?()
+        }
     }
 
     private func updateCanvasAndToolbar() {
@@ -533,26 +612,28 @@ private struct FloatingControlPillView: View {
     @ObservedObject var state: OverlayToolbarState
     @ObservedObject var settings: AppSettings
 
+    let onSelectCaptureMode: (OverlayCaptureMode) -> Void
     let onSelectRatio: (AspectRatioPreset) -> Void
+    let onSelectFullScreen: () -> Void
     let onOpenSnap: () -> Void
     let onPickSnapWindow: (SnapWindowCandidate) -> Void
     let onToggleClickHighlight: () -> Void
-    let onRecord: () -> Void
+    let onPrimaryAction: () -> Void
     let onPauseResume: () -> Void
     let onStop: () -> Void
     let onCancel: () -> Void
     let onPanDelta: (CGSize) -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if state.mode == .selecting {
                 selectionControls
             } else {
                 recordingControls
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
         .background(
             Capsule(style: .continuous)
                 .fill(.ultraThinMaterial)
@@ -571,36 +652,91 @@ private struct FloatingControlPillView: View {
 
     @ViewBuilder
     private var selectionControls: some View {
-        // Aspect Ratio Presets
-        HStack(spacing: 4) {
-            ForEach(AspectRatioPreset.allCases) { preset in
-                Button(preset.rawValue) {
-                    onSelectRatio(preset)
+        // Mode Switcher: [ Shot | Scroll | Record ]
+        HStack(spacing: 2) {
+            ForEach(OverlayCaptureMode.allCases) { mode in
+                Button {
+                    onSelectCaptureMode(mode)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: mode.systemImage)
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(mode.shortLabel)
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule().fill(state.captureMode == mode ? modeAccentColor(mode).opacity(0.32) : Color.clear)
+                    )
+                    .foregroundStyle(state.captureMode == mode ? .white : .white.opacity(0.68))
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule().fill(state.aspectRatio == preset ? Color.white.opacity(0.24) : Color.clear)
-                )
-                .foregroundStyle(state.aspectRatio == preset ? .white : .white.opacity(0.72))
             }
         }
+        .padding(2)
+        .background(Capsule().fill(Color.white.opacity(0.08)))
 
         Divider().frame(height: 18).overlay(Color.white.opacity(0.18))
+
+        // Aspect Ratio Presets (compact menu for Screenshot/Record)
+        if state.captureMode != .scroll {
+            Menu {
+                ForEach(AspectRatioPreset.allCases) { preset in
+                    Button {
+                        onSelectRatio(preset)
+                    } label: {
+                        if state.aspectRatio == preset {
+                            Label(preset.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(preset.rawValue)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(state.aspectRatio.rawValue)
+                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(state.aspectRatio == .free ? Color.white.opacity(0.10) : Color.white.opacity(0.22)))
+                .foregroundStyle(.white)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Rasio aspek area tangkap (Free / 16:9 / 4:3 / 1:1)")
+        }
+
+        // Full Screen 1-click button
+        Button {
+            onSelectFullScreen()
+        } label: {
+            Label("Full", systemImage: "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(state.isFullScreenSelection ? Color.white.opacity(0.24) : Color.white.opacity(0.10)))
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+        .help("Pilih seluruh layar aktif (Full Screen)")
 
         // Snap to Window Popover
         Button {
             onOpenSnap()
         } label: {
             Label("Snap", systemImage: "macwindow.on.rectangle")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(Color.white.opacity(0.10)))
+                .background(Capsule().fill(state.selectedWindowID != nil ? Color.blue.opacity(0.35) : Color.white.opacity(0.10)))
+                .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
+        .help("Snap ke jendela terbuka (Window Capture transparan untuk Screenshot)")
         .popover(isPresented: $state.showSnapPopover, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Snap ke Jendela")
@@ -650,9 +786,28 @@ private struct FloatingControlPillView: View {
             .padding(6)
         }
 
+        // Contextual Window Drop-Shadow toggle (only in Screenshot mode when snapped to a window)
+        if state.captureMode == .screenshot && state.selectedWindowID != nil {
+            Button {
+                settings.windowCaptureIncludeShadow.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "shadow")
+                    Text("Shadow")
+                }
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(settings.windowCaptureIncludeShadow ? Color.indigo.opacity(0.42) : Color.white.opacity(0.08)))
+                .foregroundStyle(settings.windowCaptureIncludeShadow ? .white : .white.opacity(0.6))
+            }
+            .buttonStyle(.plain)
+            .help("Sertakan drop-shadow asli macOS pada Window Capture transparan")
+        }
+
         Divider().frame(height: 18).overlay(Color.white.opacity(0.18))
 
-        // Quick Toggles: Countdown, Cursor, Click Highlight
+        // Quick Toggles: Countdown & Cursor (shared), Click Highlight (Record only)
         Button {
             settings.countdownSeconds = (settings.countdownSeconds == 0) ? 3 : 0
         } label: {
@@ -660,72 +815,102 @@ private struct FloatingControlPillView: View {
                 Image(systemName: "timer")
                 Text(settings.countdownSeconds == 0 ? "Off" : "3s")
             }
-            .font(.system(size: 11.5, weight: .medium))
+            .font(.system(size: 11, weight: .medium))
             .padding(.horizontal, 7)
             .padding(.vertical, 5)
             .background(Capsule().fill(settings.countdownSeconds > 0 ? Color.orange.opacity(0.32) : Color.white.opacity(0.08)))
             .foregroundStyle(settings.countdownSeconds > 0 ? Color.orange : .white.opacity(0.78))
         }
         .buttonStyle(.plain)
-        .help("Countdown sebelum mulai merekam (Off / 3 detik)")
+        .help("Countdown sebelum menangkap / merekam (Off / 3 detik)")
 
         Button {
             settings.showCursor.toggle()
         } label: {
             Image(systemName: "cursorarrow")
-                .font(.system(size: 12, weight: .semibold))
-                .frame(width: 28, height: 26)
+                .font(.system(size: 11.5, weight: .semibold))
+                .frame(width: 26, height: 25)
                 .background(Capsule().fill(settings.showCursor ? Color.blue.opacity(0.35) : Color.white.opacity(0.08)))
                 .foregroundStyle(settings.showCursor ? .white : .white.opacity(0.45))
         }
         .buttonStyle(.plain)
         .help("Tampilkan / sembunyikan kursor mouse")
 
-        Button {
-            onToggleClickHighlight()
-        } label: {
-            Image(systemName: "cursorarrow.click.2")
-                .font(.system(size: 12, weight: .semibold))
-                .frame(width: 28, height: 26)
-                .background(Capsule().fill(settings.highlightClicks ? Color.pink.opacity(0.35) : Color.white.opacity(0.08)))
-                .foregroundStyle(settings.highlightClicks ? .white : .white.opacity(0.45))
+        if state.captureMode == .record {
+            Button {
+                onToggleClickHighlight()
+            } label: {
+                Image(systemName: "cursorarrow.click.2")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .frame(width: 26, height: 25)
+                    .background(Capsule().fill(settings.highlightClicks ? Color.pink.opacity(0.35) : Color.white.opacity(0.08)))
+                    .foregroundStyle(settings.highlightClicks ? .white : .white.opacity(0.45))
+            }
+            .buttonStyle(.plain)
+            .help("Highlight efek klik mouse (butuh izin Accessibility)")
         }
-        .buttonStyle(.plain)
-        .help("Highlight efek klik mouse (butuh izin Accessibility)")
 
         Divider().frame(height: 18).overlay(Color.white.opacity(0.18))
 
-        // Record & Cancel Actions
+        // Single Primary CTA matching active capture mode
         Button {
-            onRecord()
+            onPrimaryAction()
         } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 8, height: 8)
-                Text("Record")
-                    .font(.system(size: 12.5, weight: .semibold))
+            HStack(spacing: 5) {
+                if state.captureMode == .record {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 8, height: 8)
+                } else {
+                    Image(systemName: state.captureMode == .screenshot ? "camera.fill" : "arrow.up.and.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                }
+                Text(primaryButtonTitle)
+                    .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 13)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(
-                Capsule().fill(Color(red: 0.96, green: 0.25, blue: 0.22))
-            )
+            .background(Capsule().fill(modeAccentColor(state.captureMode)))
         }
         .buttonStyle(.plain)
+        .help(primaryButtonHelp)
 
         Button {
             onCancel()
         } label: {
             Image(systemName: "xmark")
-                .font(.system(size: 11, weight: .bold))
+                .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(.white.opacity(0.75))
-                .frame(width: 26, height: 26)
+                .frame(width: 25, height: 25)
                 .background(Circle().fill(Color.white.opacity(0.1)))
         }
         .buttonStyle(.plain)
         .help("Batal (Esc)")
+    }
+
+    private var primaryButtonTitle: String {
+        switch state.captureMode {
+        case .screenshot: return "Capture"
+        case .scroll: return "Start Scroll"
+        case .record: return "Record"
+        }
+    }
+
+    private var primaryButtonHelp: String {
+        switch state.captureMode {
+        case .screenshot: return "Ambil Screenshot (Return / Space)"
+        case .scroll: return "Mulai Scrolling Screenshot (Milestone 3)"
+        case .record: return "Mulai Rekam Layar (Return / Space)"
+        }
+    }
+
+    private func modeAccentColor(_ mode: OverlayCaptureMode) -> Color {
+        switch mode {
+        case .screenshot: return Color(red: 0.16, green: 0.52, blue: 0.98)
+        case .scroll: return Color(red: 0.56, green: 0.36, blue: 0.96)
+        case .record: return Color(red: 0.96, green: 0.25, blue: 0.22)
+        }
     }
 
     @ViewBuilder
