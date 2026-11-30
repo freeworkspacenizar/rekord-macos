@@ -351,8 +351,11 @@ public enum AnnotationRenderer {
                 ]).cropped(to: regionRect)
             }
 
-            if let patchCG = sharedCIContext.createCGImage(filtered, from: regionRect) {
+            if let patchCG = sharedCIContext.createCGImage(filtered, from: regionRect, format: .RGBA8, colorSpace: targetCS) {
+                workingCtx.saveGState()
+                workingCtx.setBlendMode(.copy)
                 workingCtx.draw(patchCG, in: regionRect)
+                workingCtx.restoreGState()
             }
         }
 

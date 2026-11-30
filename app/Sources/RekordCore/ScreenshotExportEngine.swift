@@ -283,9 +283,15 @@ public final class ScreenshotExportEngine: @unchecked Sendable {
         var warningMessage: String? = nil
 
         if options.format == .webp && max(targetW, targetH) > Self.webpMaxDimension {
-            let ratio = Double(Self.webpMaxDimension) / Double(max(targetW, targetH))
-            targetW = max(1, Int(floor(Double(targetW) * ratio)))
-            targetH = max(1, Int(floor(Double(targetH) * ratio)))
+            if targetW >= targetH {
+                let ratio = Double(Self.webpMaxDimension) / Double(targetW)
+                targetW = Self.webpMaxDimension
+                targetH = max(1, Int(round(Double(targetH) * ratio)))
+            } else {
+                let ratio = Double(Self.webpMaxDimension) / Double(targetH)
+                targetH = Self.webpMaxDimension
+                targetW = max(1, Int(round(Double(targetW) * ratio)))
+            }
             warningMessage = "WebP dibatasi maks. 16.383 px — gambar diskalakan otomatis ke \(targetW)×\(targetH) px. Gunakan PNG atau PDF untuk resolusi penuh."
         }
 

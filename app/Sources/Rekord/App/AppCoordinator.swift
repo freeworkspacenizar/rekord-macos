@@ -306,7 +306,9 @@ final class AppCoordinator: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.restoreHiddenAuxiliaryWindows()
                 let detail = error.localizedDescription
-                self.lastError = "Gagal mengambil screenshot: \(detail)"
+                self.lastError = detail.hasPrefix("Gagal mengambil screenshot:")
+                    ? detail
+                    : "Gagal mengambil screenshot: \(detail)"
                 self.sessionState = .idle
                 self.syncMenuBar()
                 self.permissions.refresh()
@@ -408,7 +410,9 @@ final class AppCoordinator: ObservableObject {
                 url: result.url,
                 size: result.fileSize,
                 formatLabel: mediaFmt.displayLabel,
-                copied: settings.autoCopyToClipboard
+                copied: settings.autoCopyToClipboard,
+                warningMessage: result.warningMessage,
+                playSound: !settings.playScreenshotSound
             )
             sessionState = .idle
             syncMenuBar()
@@ -644,34 +648,40 @@ final class AppCoordinator: ObservableObject {
     }
 
     func copyScreenshotToClipboard(image: CGImage, url: URL?, format: ScreenshotFormat) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        let item = NSPasteboardItem()
+        let engine = screenshotExportEngine
+        Task.detached(priority: .userInitiated) {
+            let pngData = try? engine.encodeImageData(image, format: .png)
+            let tiffData: Data? = (format == .pdf) ? nil : NSBitmapImageRep(cgImage: image).tiffRepresentation
+            let pdfData: Data? = (format == .pdf) ? url.flatMap { try? Data(contentsOf: $0) } : nil
 
-        let pngData = try? screenshotExportEngine.encodeImageData(image, format: .png)
+            await MainActor.run {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                let item = NSPasteboardItem()
 
-        if format == .pdf {
-            if let url, let pdfData = try? Data(contentsOf: url) {
-                item.setData(pdfData, forType: NSPasteboard.PasteboardType(UTType.pdf.identifier))
-            }
-            if let pngData {
-                item.setData(pngData, forType: NSPasteboard.PasteboardType(UTType.png.identifier))
-            }
-        } else {
-            if let pngData {
-                item.setData(pngData, forType: NSPasteboard.PasteboardType(UTType.png.identifier))
-            }
-            let rep = NSBitmapImageRep(cgImage: image)
-            if let tiffData = rep.tiffRepresentation {
-                item.setData(tiffData, forType: .tiff)
+                if format == .pdf {
+                    if let pdfData {
+                        item.setData(pdfData, forType: NSPasteboard.PasteboardType(UTType.pdf.identifier))
+                    }
+                    if let pngData {
+                        item.setData(pngData, forType: NSPasteboard.PasteboardType(UTType.png.identifier))
+                    }
+                } else {
+                    if let pngData {
+                        item.setData(pngData, forType: NSPasteboard.PasteboardType(UTType.png.identifier))
+                    }
+                    if let tiffData {
+                        item.setData(tiffData, forType: .tiff)
+                    }
+                }
+
+                if let url {
+                    item.setString(url.absoluteString, forType: .fileURL)
+                }
+
+                pasteboard.writeObjects([item])
             }
         }
-
-        if let url {
-            item.setString(url.absoluteString, forType: .fileURL)
-        }
-
-        pasteboard.writeObjects([item])
     }
 
     func copyLastExportToClipboard(_ info: LastExportInfo) {
@@ -918,14 +928,26 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func sendExportNotification(url: URL, size: Int64, formatLabel: String, copied: Bool) {
+    private func sendExportNotification(
+        url: URL,
+        size: Int64,
+        formatLabel: String,
+        copied: Bool,
+        warningMessage: String? = nil,
+        playSound: Bool = true
+    ) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
         content.title = "Rekord — \(formatLabel) Siap (\(PreviewExportViewModel.formatBytes(size)))"
-        content.body = copied
+        let baseBody = copied
             ? "\(url.lastPathComponent) tersimpan & disalin ke clipboard."
             : "\(url.lastPathComponent) tersimpan di \(url.deletingLastPathComponent().lastPathComponent)."
-        content.sound = .default
+        if let warningMessage, !warningMessage.isEmpty {
+            content.body = "\(baseBody)\n\(warningMessage)"
+        } else {
+            content.body = baseBody
+        }
+        content.sound = playSound ? .default : nil
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }

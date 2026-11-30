@@ -65,6 +65,8 @@ struct AnnotationToolbarView: View {
     let onRedo: () -> Void
     let onResetAll: () -> Void
 
+    @State private var cornerRadiusPreDragSnapshot: AnnotationSnapshot? = nil
+
     var body: some View {
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -308,10 +310,15 @@ struct AnnotationToolbarView: View {
                     get: { bg.padding },
                     set: { nextPad in
                         var updated = bg
+                        let wasNone = (bg.padding == .none)
                         updated.padding = nextPad
-                        if nextPad != .none && updated.backdrop == .transparent {
-                            updated.backdrop = .gradientOcean
-                            updated.cornerRadius = max(updated.cornerRadius, 12)
+                        if nextPad != .none && wasNone {
+                            if updated.backdrop == .transparent {
+                                updated.backdrop = .gradientOcean
+                            }
+                            if updated.cornerRadius == 0 {
+                                updated.cornerRadius = 12
+                            }
                             updated.shadowEnabled = true
                         } else if nextPad == .none {
                             updated.cornerRadius = 0
@@ -375,13 +382,23 @@ struct AnnotationToolbarView: View {
                     value: Binding(
                         get: { Double(bg.cornerRadius) },
                         set: { val in
-                            var updated = bg
+                            var updated = document.background
                             updated.cornerRadius = CGFloat(round(val))
-                            document.setBackground(updated)
+                            document.setBackground(updated, recordUndo: false)
                         }
                     ),
                     in: 0...36,
-                    step: 2
+                    step: 2,
+                    onEditingChanged: { editing in
+                        if editing {
+                            cornerRadiusPreDragSnapshot = document.currentSnapshot()
+                        } else if let snap = cornerRadiusPreDragSnapshot {
+                            if snap.background != document.background {
+                                document.commitSnapshot(snap)
+                            }
+                            cornerRadiusPreDragSnapshot = nil
+                        }
+                    }
                 )
             }
 
@@ -539,6 +556,10 @@ struct InteractiveAnnotationCanvas: View {
             width: max(1, imgFrameNorm.width * displaySize.width),
             height: max(1, imgFrameNorm.height * displaySize.height)
         )
+        let croppedImageLogicalSize = CGSize(
+            width: max(1, renderedOutput.logicalSize.width * imgFrameNorm.width),
+            height: max(1, renderedOutput.logicalSize.height * imgFrameNorm.height)
+        )
 
         return ZStack(alignment: .topLeading) {
             Image(nsImage: renderedNSImage)
@@ -569,7 +590,7 @@ struct InteractiveAnnotationCanvas: View {
                 .onEnded { value in
                     guard editor.activeTool == .select else { return }
                     let norm = viewToNormalized(value.location, imageRect: imgRectInView)
-                    if let hitID = document.hitTest(normalizedPoint: norm, imageLogicalSize: renderedOutput.logicalSize),
+                    if let hitID = document.hitTest(normalizedPoint: norm, imageLogicalSize: croppedImageLogicalSize),
                        let item = document.items.first(where: { $0.id == hitID }),
                        case .text = item.kind {
                         editor.selectedItemID = hitID
@@ -580,7 +601,7 @@ struct InteractiveAnnotationCanvas: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    handleCanvasDragChanged(value: value, imageRect: imgRectInView)
+                    handleCanvasDragChanged(value: value, imageRect: imgRectInView, croppedLogicalSize: croppedImageLogicalSize)
                 }
                 .onEnded { value in
                     handleCanvasDragEnded(value: value, imageRect: imgRectInView)
@@ -588,7 +609,7 @@ struct InteractiveAnnotationCanvas: View {
         )
     }
 
-    private func handleCanvasDragChanged(value: DragGesture.Value, imageRect: CGRect) {
+    private func handleCanvasDragChanged(value: DragGesture.Value, imageRect: CGRect, croppedLogicalSize: CGSize) {
         if editor.isEditingText { return }
         let startNorm = viewToNormalized(value.startLocation, imageRect: imageRect)
         let currNorm = viewToNormalized(value.location, imageRect: imageRect)
@@ -607,7 +628,7 @@ struct InteractiveAnnotationCanvas: View {
                         originalItem: selItem,
                         preDragSnapshot: document.currentSnapshot()
                     )
-                } else if let hitID = document.hitTest(normalizedPoint: startNorm, imageLogicalSize: renderedOutput.logicalSize),
+                } else if let hitID = document.hitTest(normalizedPoint: startNorm, imageLogicalSize: croppedLogicalSize),
                           let hitItem = document.items.first(where: { $0.id == hitID }) {
                     editor.selectedItemID = hitID
                     activeHandleDrag = HandleDragState(

@@ -362,9 +362,11 @@ public struct AnnotationDocument: Equatable, Sendable {
         return copy
     }
 
-    public mutating func setBackground(_ newBackground: AnnotationBackgroundConfig) {
+    public mutating func setBackground(_ newBackground: AnnotationBackgroundConfig, recordUndo: Bool = true) {
         if background == newBackground { return }
-        commitSnapshot()
+        if recordUndo {
+            commitSnapshot()
+        }
         background = newBackground
     }
 
